@@ -1602,8 +1602,123 @@ cleanups.push(() => {
 // ── Keep the shelf in step with whatever panel is open ──
 
 let shelfQueued = false;
+
+// ── 책장 배치 (마리나라 2.5.3) ──
+// 2.5.3의 사이드 패널 목록은 화면에 보이는 줄만 그리는 가상 목록이고, 줄마다 카드 하나가 위아래로만 놓인다.
+// 그대로는 예전 같은 책장(타일 격자)이 안 되므로, 카드마다 칸(열·행) 위치를 계산해서 옮겨 놓는다.
+//  - 줄 하나가 차지하는 칸 높이를 「책장 한 줄 높이 ÷ 열 수」로 맞춰서, 가상 목록이 스크롤 위치에 맞는 카드를 그려 주게 한다.
+//  - 목록 전체 높이는 실제 책장 높이로 직접 정한다.
+const SHELF_CARD = ':scope > [data-index] > :is([data-touch-drag-card="character"], [data-touch-drag-card="persona"])';
+const shelves = new Map(); // 목록 요소 → { gap, mutate, resize, busy }
+// 가상 목록은 아직 안 그려 본 줄의 높이를 「추정값」으로 치기 때문에, 목록이 아주 길면 멀리 점프한 스크롤에서 책장 칸이 잠깐 비어 보일 수 있다.
+// 실제 가상 스크롤 엔진으로 실험해 보니 100개까지는 비는 곳이 없어서, 그보다 긴 목록은 책장 대신 가로 줄 카드로 둔다.
+const SHELF_MAX = 100;
+const SHELF_GAP_X = 12;
+const SHELF_GAP_Y = 20;
+const SHELF_TEXT_H = 58; // 표지 아래 이름·정보 칸 높이
+
+function shelfRowY(row) {
+  const m = /translateY\(\s*(-?[\d.]+)px\s*\)/.exec(row.style.transform || "");
+  return m ? Number(m[1]) : null;
+}
+
+function setShelfVar(el, name, value) {
+  if (el.style.getPropertyValue(name) !== value) el.style.setProperty(name, value);
+}
+
+function clearShelfVars(list) {
+  for (const name of ["--mf-shelf-w", "--mf-shelf-h", "--mf-shelf-card-h", "--mf-shelf-total"]) list.style.removeProperty(name);
+  for (const row of list.children) {
+    row.style?.removeProperty("--mf-x");
+    row.style?.removeProperty("--mf-y");
+  }
+}
+
+function placeShelf(list) {
+  const entry = shelves.get(list);
+  if (!entry || entry.busy) return;
+  const rows = [...list.children].filter((el) => el.hasAttribute("data-index"));
+  const width = list.clientWidth;
+  if (!rows.length || width < 80) return;
+  const total = Number(list.dataset.count) || rows.length;
+  if (total > SHELF_MAX) {
+    // 너무 긴 목록: 책장 배치를 풀고 가로 줄 카드 모양으로 돌아간다.
+    if (list.hasAttribute("data-mf-shelf")) {
+      delete list.dataset.mfShelf;
+      clearShelfVars(list);
+    }
+    return;
+  }
+  if (!list.hasAttribute("data-mf-shelf")) list.dataset.mfShelf = "";
+  entry.busy = true;
+  try {
+    // 예전 격자 규칙과 같은 열 수: 한 칸 최소 150px(좁은 화면은 3열), 칸 사이 12px
+    const minTile = Math.min(150, (width - 24) / 3);
+    const cols = Math.max(1, Math.floor((width + SHELF_GAP_X) / (minTile + SHELF_GAP_X)));
+    const colW = (width - SHELF_GAP_X * (cols - 1)) / cols;
+    const cardH = Math.round((colW * 4) / 3) + SHELF_TEXT_H;
+    const tile = cardH + SHELF_GAP_Y; // 책장 한 줄이 차지하는 높이
+    // 가상 목록이 줄 사이에 두는 간격(gap)은 처음 한 번, 아직 우리가 높이를 바꾸기 전의 두 줄로 읽는다.
+    if (entry.gap === undefined && rows.length >= 2) {
+      const [a, b] = rows;
+      const ya = shelfRowY(a);
+      const yb = shelfRowY(b);
+      if (ya !== null && yb !== null && Number(b.dataset.index) === Number(a.dataset.index) + 1) {
+        const gap = yb - ya - a.getBoundingClientRect().height;
+        if (gap >= -0.5 && gap <= 14) entry.gap = Math.max(0, Math.round(gap * 2) / 2);
+      }
+    }
+    const gap = entry.gap ?? 4;
+    const slot = Math.max(1, tile / cols - gap); // 줄 하나의 높이
+    const count = Number(list.dataset.count) || rows.length;
+    const shelfRows = Math.ceil(count / cols);
+    setShelfVar(list, "--mf-shelf-w", `${colW}px`);
+    setShelfVar(list, "--mf-shelf-h", `${slot}px`);
+    setShelfVar(list, "--mf-shelf-card-h", `${cardH}px`);
+    setShelfVar(list, "--mf-shelf-total", `${Math.max(0, shelfRows * tile - SHELF_GAP_Y)}px`);
+    for (const row of rows) {
+      const index = Number(row.dataset.index);
+      if (!Number.isFinite(index)) continue;
+      setShelfVar(row, "--mf-x", `${(index % cols) * (colW + SHELF_GAP_X)}px`);
+      setShelfVar(row, "--mf-y", `${Math.floor(index / cols) * tile}px`);
+    }
+  } finally {
+    entry.busy = false;
+  }
+}
+
+function releaseShelf(list) {
+  const entry = shelves.get(list);
+  if (!entry) return;
+  entry.mutate.disconnect();
+  entry.resize.disconnect();
+  shelves.delete(list);
+  if (!list.isConnected) return;
+  delete list.dataset.mfShelf;
+  clearShelfVars(list);
+}
+
+function layoutShelves() {
+  for (const list of [...shelves.keys()]) if (!list.isConnected) releaseShelf(list);
+  for (const list of doc.querySelectorAll('[data-component="RightPanel"] [data-virtual-list]')) {
+    if (shelves.has(list) || !list.querySelector(SHELF_CARD)) continue;
+    // 줄이 새로 그려지거나 위치 값이 바뀔 때마다 바로(그림 그리기 전에) 다시 배치한다.
+    const mutate = new MutationObserver(() => placeShelf(list));
+    const resize = new ResizeObserver(() => placeShelf(list));
+    shelves.set(list, { gap: undefined, mutate, resize, busy: false });
+    // (같은 대상을 observe로 두 번 부르면 앞의 옵션이 덮어써지므로 한 번에 건다.) 줄 style = 가상 목록이 매기는 위치.
+    mutate.observe(list, { childList: true, subtree: true, attributes: true, attributeFilter: ["data-count", "style"] });
+    resize.observe(list);
+    placeShelf(list);
+  }
+}
+cleanups.push(() => {
+  for (const list of [...shelves.keys()]) releaseShelf(list);
+});
+
 function refreshShelf() {
   shelfQueued = false;
+  layoutShelves();
   toneRows();
   titleTools();
   dressChatList();

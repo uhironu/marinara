@@ -7109,14 +7109,14 @@ display: none;
 .akb-call-cell span { font-size: 11.5px; color: var(--akb-slate); margin-right: 6px; }
 .akb-call-cell input { width: 88px !important; }
 
-/* 마리나라 2.5.3: 사이드 패널 목록이 화면에 보이는 줄만 그리는 가상 목록(PanelVirtualList)이 되어서 한 줄에 카드 하나씩 놓인다.
-   예전처럼 카드를 타일 격자로 깔 수 없으니, 이 목록 안의 캐릭터·페르소나 카드는 가로로 긴 한 줄 카드로 꾸민다. */
+/* 마리나라 2.5.3: 사이드 패널 목록은 화면에 보이는 줄만 그리는 가상 목록(PanelVirtualList)이라 한 줄에 카드 하나씩 놓인다.
+   책장 배치(테마 JS의 placeShelf)가 붙지 않은 목록의 캐릭터·페르소나 카드만 가로로 긴 한 줄 카드로 꾸민다. */
 :root[data-mf="on"] [data-virtual-list] > [data-index] {
 display: block !important;
 grid-template-columns: none !important;
 gap: 0 !important;
 }
-:root[data-mf="on"] [data-virtual-list] > [data-index] > :is([data-touch-drag-card="character"], [data-touch-drag-card="persona"]) {
+:root[data-mf="on"] [data-virtual-list]:not([data-mf-shelf]) > [data-index] > :is([data-touch-drag-card="character"], [data-touch-drag-card="persona"]) {
 flex-direction: row !important;
 align-items: center !important;
 gap: 14px !important;
@@ -7124,21 +7124,21 @@ margin: 0 !important;
 padding: 10px 6px !important;
 border-bottom: 1px dotted var(--mf-dot) !important;
 }
-:root[data-mf="on"] [data-virtual-list] > [data-index] > :is([data-touch-drag-card="character"], [data-touch-drag-card="persona"]) > .mari-avatar-placeholder {
+:root[data-mf="on"] [data-virtual-list]:not([data-mf-shelf]) > [data-index] > :is([data-touch-drag-card="character"], [data-touch-drag-card="persona"]) > .mari-avatar-placeholder {
 width: 56px !important;
 flex: none !important;
 }
-:root[data-mf="on"] [data-virtual-list] > [data-index] > :is([data-touch-drag-card="character"], [data-touch-drag-card="persona"]) > .min-w-0.flex-1 {
+:root[data-mf="on"] [data-virtual-list]:not([data-mf-shelf]) > [data-index] > :is([data-touch-drag-card="character"], [data-touch-drag-card="persona"]) > .min-w-0.flex-1 {
 min-width: 0;
 flex: 1 1 auto !important;
 }
-:root[data-mf="on"] [data-virtual-list] > [data-index] > [data-touch-drag-card="character"] .min-w-0.flex-1 > .mari-chrome-text-muted.flex {
+:root[data-mf="on"] [data-virtual-list]:not([data-mf-shelf]) > [data-index] > [data-touch-drag-card="character"] .min-w-0.flex-1 > .mari-chrome-text-muted.flex {
 position: static !important;
 display: inline-flex !important;
 background: none !important;
 padding: 0 !important;
 }
-:root[data-mf="on"] [data-virtual-list] > [data-index] > :is([data-touch-drag-card="character"], [data-touch-drag-card="persona"]) > .absolute.right-2 {
+:root[data-mf="on"] [data-virtual-list]:not([data-mf-shelf]) > [data-index] > :is([data-touch-drag-card="character"], [data-touch-drag-card="persona"]) > .absolute.right-2 {
 top: 50% !important;
 bottom: auto !important;
 right: 6px !important;
@@ -7148,19 +7148,45 @@ margin-top: 0 !important;
 flex-wrap: nowrap !important;
 }
 
-/* 마리나라 2.5.3 라이브러리 도구줄(LibraryToolbar): 추가·가져오기·선택 버튼은 아이콘이 상황에 따라 빠질 수 있어서
-   예전처럼 아이콘만 있는 동그라미로 줄이면 빈 원이 된다. 글자(data-fit-label)를 그대로 보여 주는 알약 버튼으로 둔다. */
-:root[data-mf="on"]:not(#mf-lib) [data-component="RightPanel"] div > .flex.gap-2 > button:has(> [data-fit-label]) {
-width: auto !important;
-min-width: 36px;
-height: 36px !important;
-min-height: 36px !important;
-flex: 0 1 auto !important;
-gap: 6px !important;
-padding: 0 14px !important;
-border-radius: var(--mf-pill) !important;
-font-size: 12px !important;
+/* 책장 배치: 테마 JS(placeShelf)가 줄마다 --mf-x/--mf-y(칸 위치)와 목록의 --mf-shelf-*(칸 크기·전체 높이)를 정해 준다. */
+:root[data-mf="on"] [data-virtual-list][data-mf-shelf] {
+height: var(--mf-shelf-total, auto) !important;
 }
-:root[data-mf="on"]:not(#mf-lib) [data-component="RightPanel"] div > .flex.gap-2 > button > [data-fit-label] {
-display: inline !important;
+:root[data-mf="on"] [data-virtual-list][data-mf-shelf] > [data-index] {
+width: var(--mf-shelf-w, 150px) !important;
+height: var(--mf-shelf-h, 1px) !important;
+transform: translate(var(--mf-x, 0px), var(--mf-y, 0px)) !important;
+overflow: visible;
+}
+:root[data-mf="on"] [data-virtual-list][data-mf-shelf] > [data-index] > :is([data-touch-drag-card="character"], [data-touch-drag-card="persona"]) {
+height: var(--mf-shelf-card-h, auto) !important;
+overflow: hidden;
+}
+
+/* 마리나라 2.5.3 라이브러리 도구줄(LibraryToolbar): 추가·가져오기·선택 버튼의 아이콘은 글자와 함께 들어갈 공간이 있을 때만 그려져서,
+   글자를 숨긴 동그라미가 비어 보인다. 마리나라가 쓰는 같은 모양(lucide의 Plus·Download·Check)을 직접 그려 넣는다.
+   마리나라가 아이콘을 그렸을 때(svg가 있을 때)는 그 아이콘을 그대로 쓴다. */
+:root[data-mf="on"] [data-component="RightPanel"] div > .flex.gap-2 > button:has(> [data-fit-label]) {
+display: inline-flex !important;
+align-items: center;
+justify-content: center;
+}
+:root[data-mf="on"] [data-component="RightPanel"] div > .flex.gap-2 > button:has(> [data-fit-label]):not(:has(> svg))::before {
+content: "";
+display: block;
+width: 16px;
+height: 16px;
+flex: none;
+background-color: currentColor;
+-webkit-mask: var(--mf-ic) center / contain no-repeat;
+mask: var(--mf-ic) center / contain no-repeat;
+}
+:root[data-mf="on"] [data-component="RightPanel"] div > .flex.gap-2 > .mari-panel-gradient-button {
+--mf-ic: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M5 12h14'/%3E%3Cpath d='M12 5v14'/%3E%3C/svg%3E");
+}
+:root[data-mf="on"] [data-component="RightPanel"] div > .flex.gap-2 > button:not(.mari-panel-gradient-button):not([aria-pressed]) {
+--mf-ic: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 15V3'/%3E%3Cpath d='M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4'/%3E%3Cpath d='m7 10 5 5 5-5'/%3E%3C/svg%3E");
+}
+:root[data-mf="on"] [data-component="RightPanel"] div > .flex.gap-2 > button[aria-pressed] {
+--mf-ic: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M20 6 9 17l-5-5'/%3E%3C/svg%3E");
 }
