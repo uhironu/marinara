@@ -6222,11 +6222,9 @@ const TYPES = {
     auto: true,
     hosts: ["api.deepseek.com"],
     providers: ["deepseek"],
-    // 피크 시간(UTC 평일 01–04시, 06–10시)에는 두 배. 그 밖에는 아래 값.
-    prices: () => [
-      { id: uid(), label: "deepseek-flash", match: ["flash", "deepseek-chat"], in: 0.15, cache: 0.003, out: 0.6, cw: 0, peak: 2 },
-      { id: uid(), label: "deepseek-v4-pro", match: ["v4-pro", "pro", "reasoner"], in: 0.66, cache: 0.022, out: 1.98, cw: 0, peak: 2 },
-    ],
+    // 피크 시간(UTC 평일 01–04시, 06–10시 = 베이징 9–12시, 14–18시)에는 두 배. 그 밖에는 아래 값.
+    // 위안 계정(중국 플랫폼)은 위안 가격표를, 달러 계정(해외 플랫폼)은 달러 가격표를 쓴다. (공식 가격 페이지 기준)
+    prices: () => deepseekPrices("CNY"),
   },
   openrouter: {
     label: "오픈라우터",
@@ -6265,6 +6263,17 @@ const TYPES = {
     prices: () => [],
   },
 };
+function deepseekPrices(unit) {
+  const [flash, pro] =
+    unit === "CNY"
+      ? [{ in: 1, cache: 0.02, out: 4 }, { in: 4.5, cache: 0.15, out: 13.5 }]
+      : [{ in: 0.15, cache: 0.003, out: 0.6 }, { in: 0.66, cache: 0.022, out: 1.98 }];
+  return [
+    { id: uid(), label: "deepseek-flash", match: ["flash", "deepseek-chat"], ...flash, cw: 0, peak: 2 },
+    { id: uid(), label: "deepseek-v4-pro", match: ["v4-pro", "pro", "reasoner"], ...pro, cw: 0, peak: 2 },
+  ];
+}
+
 const TYPE_ORDER = ["vertex", "deepseek", "openrouter", "nanogpt", "copilot", "newapi"];
 
 const KIND = {
@@ -6319,8 +6328,10 @@ function newAccount(type) {
     id: uid(),
     type,
     name: base.label,
-    mode: base.auto ? "auto" : "manual",
-    currency: type === "vertex" ? "KRW" : type === "newapi" ? "CNY" : "USD",
+    // 기타 사이트(LinkAPI 등 선불 충전 사이트)는 키에 한도가 없어 잔액을 못 읽으니 「직접 적기」가 기본이다.
+    mode: base.auto && type !== "newapi" ? "auto" : "manual",
+    currency: type === "vertex" ? "KRW" : type === "newapi" || type === "deepseek" ? "CNY" : "USD",
+    priceUnit: type === "deepseek" ? "CNY" : undefined, // 단가표 숫자의 통화 (딥시크: 위안 | 달러)
     key: "",
     baseUrl: type === "newapi" ? "" : "",
     region: "global",
@@ -6973,6 +6984,19 @@ function matchRow(account, model) {
   return rows.find((r) => r.exact || r.auto) || rows[0] || null;
 }
 
+// 위안으로 적은 단가표(딥시크 중국 플랫폼)를 계산에 쓰는 달러 기준으로 바꾸는 배율. 사이트 단가표는 이미 환산돼 있어서 1.
+function priceUnitMult(account) {
+  if (account?.priceUnit !== "CNY" || usesSitePricing(account)) return 1;
+  return (Number(state.cfg?.fx?.cny) || 194) / (Number(state.cfg?.fx?.usd) || 1410);
+}
+
+// 영수증 「단가」 칸에 보여 줄 통화와 나눌 값 (실제 결제 통화로 보여 준다)
+function priceShown(account) {
+  if (account?.priceUnit === "CNY" && !usesSitePricing(account)) return { sym: "¥", div: priceUnitMult(account) };
+  if (usesSitePricing(account) && siteRateModeOf(account) === "cny") return { sym: "¥", div: siteRateMultiplier(account) };
+  return { sym: "$", div: 1 };
+}
+
 function priceFor(account, model, t) {
   if (!account) return null;
   const m = normModel(model);
@@ -6981,6 +7005,7 @@ function priceFor(account, model, t) {
   if (!row) return null;
   let mult = row.peak && isDeepseekPeak(t) ? row.peak : 1;
   if (account.type === "vertex" && account.region === "regional") mult *= 1.1;
+  mult *= priceUnitMult(account); // 위안 단가표는 달러 환산으로 바꿔서 나머지 계산이 그대로 맞게 한다
   return {
     in: (Number(row.in) || 0) * mult,
     cache: (Number(row.cache) || 0) * mult,
@@ -7089,6 +7114,13 @@ async function ensurePrice(account, model) {
       repriceMissing(account.id);
       return "added";
     }
+  }
+  if (account.priceUnit === "CNY") {
+    // 위안 단가표에 오픈라우터(달러) 가격을 섞으면 단위가 틀어지므로 「단가 없음」으로 두고 직접 적게 한다.
+    account.missing = [m, ...(account.missing || []).filter((x) => x !== m)].slice(0, 12);
+    markDirty("cfg");
+    notifyChange();
+    return false;
   }
   await loadOpenRouterModels();
   if (priceFor(account, model, Date.now())) return "have";
@@ -7986,6 +8018,48 @@ async function fetchCopilot(account) {
 }
 
 let refreshing = false;
+// 딥시크는 계정이 위안(중국 플랫폼)인지 달러(해외 플랫폼)인지에 따라 단가표 숫자가 다르다.
+// 잔액이 어느 통화로 오는지 보고, 손대지 않은 기본 단가표라면 맞는 쪽으로 바꾸고 지난 기록을 다시 계산한 뒤 알려 준다.
+function isDefaultDeepseekRow(row, unit) {
+  return deepseekPrices(unit).find((d) => d.label === row.label && d.in === Number(row.in) && d.cache === Number(row.cache) && d.out === Number(row.out));
+}
+function syncDeepseekUnit(account, billed) {
+  if (account.type !== "deepseek" || (billed !== "CNY" && billed !== "USD")) return;
+  if (account.priceUnit === billed) return;
+  const have = account.priceUnit || "USD"; // priceUnit이 없던 예전 계정은 달러 단가표
+  const defaults = (account.prices || []).filter((r) => isDefaultDeepseekRow(r, have));
+  const untouched = deepseekPrices(have).every((d) => defaults.some((r) => r.label === d.label));
+  if (!untouched) {
+    account.priceUnit ||= "USD"; // 직접 고친 단가표는 건드리지 않는다
+    markDirty("cfg");
+    return;
+  }
+  const keep = (account.prices || []).filter((r) => !isDefaultDeepseekRow(r, have) && !(r.auto && !r.fromSite)); // 직접 적은 줄은 남기고, 자동으로 받은 달러 줄은 뺀다
+  account.prices = [...deepseekPrices(billed), ...keep];
+  account.priceUnit = billed;
+  repriceAccount(account.id, true);
+  markDirty("cfg");
+  showToast(`${account.name} 단가표를 ${billed === "CNY" ? "위안" : "달러"} 기준으로 맞췄어요`, `딥시크 공식 ${billed === "CNY" ? "중국(위안)" : "해외(달러)"} 가격표로 바꾸고 지난 기록도 다시 계산했어요.`);
+}
+
+// 마리나라가 읽어 오는 잔액 통화에 계좌 통화를 맞춘다(입력 칸의 $/¥/원 표시와 남은 비율 계산이 같은 단위가 되도록).
+function syncAccountCurrency(account, result) {
+  if (!["USD", "CNY", "KRW"].includes(result.currency)) return;
+  if (account.currency !== result.currency) account.currency = result.currency;
+  syncDeepseekUnit(account, result.currency);
+}
+
+// 선불 충전 사이트(LinkAPI 등)는 키에 한도가 없어서 잔액을 읽을 수 없다. 오류만 띄우지 않고
+// 「직접 적은 잔액에서 쓴 만큼 빼기」로 바꿔서 잔액이 계속 보이게 한다.
+function switchToWalletManual(account) {
+  if (account.mode !== "auto") return;
+  account.mode = "manual";
+  if (usesSitePricing(account) && siteRateModeOf(account) === "cny") account.currency = "CNY";
+  account.auto = null;
+  markDirty("cfg");
+  showToast(`${account.name} 잔액은 직접 적는 방식으로 바꿨어요`, "이 키는 한도가 없어서(선불 충전) 잔액을 읽을 수 없어요. 「잔액 수정」에 지금 남은 금액을 적으면 쓴 만큼 빼서 보여 줘요.");
+}
+
 async function refreshBalances(force) {
   if (refreshing || !state.cfg?.setup) return;
   refreshing = true;
@@ -7997,8 +8071,13 @@ async function refreshBalances(force) {
         const result = normalizeSiteBalance(account, await fetchBalance(account, force));
         if (result.granted && !account.start) account.start = result.granted;
         account.auto = { ...result, at: Date.now(), error: "" };
+        syncAccountCurrency(account, result);
       } catch (error) {
         const message = String(error?.message || error);
+        if (/한도가 없어서/.test(message) && account.type !== "copilot") {
+          switchToWalletManual(account);
+          continue;
+        }
         account.auto = { ...(account.auto || {}), at: Date.now(), error: /Failed to fetch|NetworkError|Load failed/i.test(message) ? "사이트가 브라우저에서 잔액 묻는 걸 막아 뒀어요" : message };
       }
       checkAlerts(account.id);
@@ -9099,7 +9178,7 @@ function priceSection(account) {
     loadSitePricing(origin, account, false).then((c) => c && (refreshAutoPrices(account), repriceMissing(account.id), softRender(400)));
   }
 
-  const sec = h("section.akb-sec", null, h("h3", null, "단가 (100만 토큰당 달러 · 회당 과금)"));
+  const sec = h("section.akb-sec", null, h("h3", null, account.priceUnit === "CNY" && !useSite ? "단가 (100만 토큰당 위안 · 회당 과금)" : "단가 (100만 토큰당 달러 · 회당 과금)"));
   sec.append(
     h(
       "p.akb-hint",
@@ -9816,7 +9895,7 @@ function accountForm(draft, compact) {
     box.append(field("지금 남은 크레딧", draft.type === "vertex" ? "구글 클라우드 콘솔 → 결제 → 크레딧에서 볼 수 있어요" : null, numberInput(draft.anchor?.amount, (v) => (draft.anchor = v ? { amount: v, at: Date.now() } : null), unit)));
   }
   if (draft.type !== "copilot") {
-    const unit = curSymbol(draft.mode === "auto" ? (usesSitePricing(draft) && siteRateModeOf(draft) === "cny" ? "CNY" : "USD") : draft.currency);
+    const unit = curSymbol(draft.mode === "auto" ? draft.auto?.currency || (draft.type === "deepseek" ? draft.currency : usesSitePricing(draft) && siteRateModeOf(draft) === "cny" ? "CNY" : "USD") : draft.currency);
     box.append(field("처음 받은 크레딧", "모르면 비워 두세요", numberInput(draft.start, (v) => (draft.start = v), unit)));
     const date = h("input", { type: "date", value: draft.expiry || "" });
     date.addEventListener("change", () => (draft.expiry = date.value));
@@ -10172,7 +10251,7 @@ function renderReceipt(drawer, { main, swipes, peek, chatId }) {
     h("span", null, disp(inputKrw), h("i", null, open ? "▴" : "▾")),
   );
   inSec.append(head);
-  if (isPerCall) inSec.append(h("p.akb-hint", null, `이 모델은 토큰 수와 무관하게 요청 1회당 ${usd(mv.price.perCall)} 고정 과금이에요.`));
+  if (isPerCall) inSec.append(h("p.akb-hint", null, `이 모델은 토큰 수와 무관하게 요청 1회당 ${(() => { const ps = priceShown(mv.account); return `${ps.sym}${round4(mv.price.perCall / ps.div)}`; })()} 고정 과금이에요.`));
   else if (!breakdown) inSec.append(h("p.akb-hint", null, "이 답장의 보낸 프롬프트가 저장돼 있지 않아서 요소별로 나눌 수 없어요."));
   else if (!open) {
     const mix = h("div.akb-mix");
@@ -10266,7 +10345,7 @@ function renderReceipt(drawer, { main, swipes, peek, chatId }) {
     cell("끝난 이유", x.f ? (/stop|end_turn|STOP/i.test(x.f) ? "정상 완료" : /length|max/i.test(x.f) ? "길이 제한" : x.f) : "—");
     cell("요청 횟수", x.r ? `${x.r}번` : "—");
     cell("환율", `${num(mv.rate)}원`);
-    cell("단가", mv.price ? (mv.price.perCall > 0 ? `${mv.price.label || ""} 회당 ${usd(mv.price.perCall)}` : `${mv.price.label || ""} $${mv.price.in}/$${mv.price.cache}/$${mv.price.out}`) : "없음");
+    cell("단가", mv.price ? (() => { const ps = priceShown(mv.account); const f = (v) => `${ps.sym}${round4(v / ps.div)}`; return mv.price.perCall > 0 ? `${mv.price.label || ""} 회당 ${f(mv.price.perCall)}` : `${mv.price.label || ""} ${f(mv.price.in)}/${f(mv.price.cache)}/${f(mv.price.out)}`; })() : "없음");
     info.append(grid);
     if (x.c && peek?.generationInfo) {
       const max = Number(peek?.maxContext || 0);
