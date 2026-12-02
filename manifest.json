@@ -1,0 +1,16 @@
+{
+  "kind": "marinara.personal-extension",
+  "version": 1,
+  "config": {
+    "name": "MARINARA FRAME",
+    "version": "0.2.0",
+    "description": "A book-like theme for Marinara Engine with integrated Extension Drawer and API Ledger (bottom-of-message receipt button, LinkAPI /api/pricing auto-sync & per-call support, warm book styling, and auto-closing side panels).",
+    "runtime": "client",
+    "enabled": false,
+    "capabilities": [
+      "full_page_access"
+    ],
+    "cssPath": "extension.css",
+    "jsPath": "extension.js"
+  }
+}
