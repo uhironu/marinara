@@ -408,15 +408,16 @@ border: 0 !important;
 box-shadow: none !important;
 background: var(--mf-page) !important;
 }
-:root[data-mf="on"] [data-component="SidebarSlot"] > [data-component="SidebarSlotPanel"] > [data-component="RightPanelDesktop"][aria-hidden="false"] {
+:root[data-mf="on"] [data-component="SidebarSlot"][aria-hidden="false"] > [data-component="SidebarSlotPanel"] > [data-component="RightPanelDesktop"][aria-hidden="false"] {
 border: 0 !important;
 background: var(--mf-page) !important;
 }
-:root[data-mf="on"] [data-component="AppShell"]:has([data-component="RightPanelDesktop"][aria-hidden="false"]) > [role="separator"][aria-orientation="vertical"] {
+:root[data-mf="on"] [data-component="AppShell"]:has(> [data-component="RightPanelDesktopSlot"][aria-hidden="false"]) > [role="separator"][aria-orientation="vertical"],
+:root[data-mf="on"] [data-component="AppShell"]:has(> [data-component="SidebarSlot"][aria-hidden="false"] [data-component="RightPanelDesktop"][aria-hidden="false"]) > [role="separator"][aria-orientation="vertical"] {
 display: none !important;
 }
 }
-:root[data-mf="on"]:has([data-component="RightPanelDesktop"][aria-hidden="false"], [data-component="RightPanelMobile"]) .mari-window-bubble:not([data-chat-widget-preview] *) {
+:root[data-mf="on"]:has([data-component="RightPanelDesktopSlot"][aria-hidden="false"], [data-component="SidebarSlot"][aria-hidden="false"] [data-component="RightPanelDesktop"][aria-hidden="false"], [data-component="RightPanelMobile"]) .mari-window-bubble:not([data-chat-widget-preview] *) {
 visibility: hidden !important;
 }
 :root[data-mf="on"] [data-component="HomeBrowserHub"]:has(> .mf-home) {
@@ -7107,3 +7108,59 @@ display: none;
 .akb-call-cell { text-align: right; white-space: nowrap; }
 .akb-call-cell span { font-size: 11.5px; color: var(--akb-slate); margin-right: 6px; }
 .akb-call-cell input { width: 88px !important; }
+
+/* 마리나라 2.5.3: 사이드 패널 목록이 화면에 보이는 줄만 그리는 가상 목록(PanelVirtualList)이 되어서 한 줄에 카드 하나씩 놓인다.
+   예전처럼 카드를 타일 격자로 깔 수 없으니, 이 목록 안의 캐릭터·페르소나 카드는 가로로 긴 한 줄 카드로 꾸민다. */
+:root[data-mf="on"] [data-virtual-list] > [data-index] {
+display: block !important;
+grid-template-columns: none !important;
+gap: 0 !important;
+}
+:root[data-mf="on"] [data-virtual-list] > [data-index] > :is([data-touch-drag-card="character"], [data-touch-drag-card="persona"]) {
+flex-direction: row !important;
+align-items: center !important;
+gap: 14px !important;
+margin: 0 !important;
+padding: 10px 6px !important;
+border-bottom: 1px dotted var(--mf-dot) !important;
+}
+:root[data-mf="on"] [data-virtual-list] > [data-index] > :is([data-touch-drag-card="character"], [data-touch-drag-card="persona"]) > .mari-avatar-placeholder {
+width: 56px !important;
+flex: none !important;
+}
+:root[data-mf="on"] [data-virtual-list] > [data-index] > :is([data-touch-drag-card="character"], [data-touch-drag-card="persona"]) > .min-w-0.flex-1 {
+min-width: 0;
+flex: 1 1 auto !important;
+}
+:root[data-mf="on"] [data-virtual-list] > [data-index] > [data-touch-drag-card="character"] .min-w-0.flex-1 > .mari-chrome-text-muted.flex {
+position: static !important;
+display: inline-flex !important;
+background: none !important;
+padding: 0 !important;
+}
+:root[data-mf="on"] [data-virtual-list] > [data-index] > :is([data-touch-drag-card="character"], [data-touch-drag-card="persona"]) > .absolute.right-2 {
+top: 50% !important;
+bottom: auto !important;
+right: 6px !important;
+left: auto !important;
+transform: translateY(-50%) !important;
+margin-top: 0 !important;
+flex-wrap: nowrap !important;
+}
+
+/* 마리나라 2.5.3 라이브러리 도구줄(LibraryToolbar): 추가·가져오기·선택 버튼은 아이콘이 상황에 따라 빠질 수 있어서
+   예전처럼 아이콘만 있는 동그라미로 줄이면 빈 원이 된다. 글자(data-fit-label)를 그대로 보여 주는 알약 버튼으로 둔다. */
+:root[data-mf="on"]:not(#mf-lib) [data-component="RightPanel"] div > .flex.gap-2 > button:has(> [data-fit-label]) {
+width: auto !important;
+min-width: 36px;
+height: 36px !important;
+min-height: 36px !important;
+flex: 0 1 auto !important;
+gap: 6px !important;
+padding: 0 14px !important;
+border-radius: var(--mf-pill) !important;
+font-size: 12px !important;
+}
+:root[data-mf="on"]:not(#mf-lib) [data-component="RightPanel"] div > .flex.gap-2 > button > [data-fit-label] {
+display: inline !important;
+}

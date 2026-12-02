@@ -756,7 +756,7 @@ function refresh() {
     !trackScreen.hold &&
     lastPanelClick.screen !== "other" &&
     Date.now() - lastPanelClick.at < 1500 &&
-    doc.querySelector('[data-component="RightPanelDesktop"][aria-hidden="false"]')
+    doc.querySelector('[data-component="RightPanelDesktopSlot"][aria-hidden="false"], [data-component="SidebarSlot"][aria-hidden="false"] [data-component="RightPanelDesktop"][aria-hidden="false"]')
   ) {
     lastPanelClick.at = 0;
     engine("closeRightPanel")?.();
@@ -941,10 +941,34 @@ const formatDay = (value) => {
 
 let characters = [];
 let charactersAt = 0;
+// 마리나라 2.5.3부터 GET /api/characters가 전체 배열 대신 한 번에 최대 100명씩 {items, limit, offset, hasMore}로 답한다.
+// (2.5.2는 배열) 둘 다 읽을 수 있게 페이지를 끝까지 모은다.
+async function fetchAllCharacterRows() {
+  const rows = [];
+  const seen = new Set();
+  let offset = 0;
+  for (let page = 0; page < 500; page += 1) {
+    const response = await marinara.fetch(`/api/characters?limit=100&offset=${offset}`);
+    if (!response.ok) return page === 0 ? [] : rows;
+    const body = await response.json();
+    if (Array.isArray(body)) return body; // 페이지 없이 전체 배열로 주는 버전
+    const items = Array.isArray(body?.items) ? body.items : [];
+    for (const row of items) {
+      const id = row?.id;
+      if (id !== undefined && seen.has(id)) continue;
+      if (id !== undefined) seen.add(id);
+      rows.push(row);
+    }
+    if (!body?.hasMore || items.length === 0) break;
+    offset = (Number(body.offset) || offset) + items.length;
+  }
+  return rows;
+}
+
 async function loadCharacters(force) {
   if (!force && characters.length && Date.now() - charactersAt < 60000) return characters;
   try {
-    const list = await marinara.fetch("/api/characters").then((response) => (response.ok ? response.json() : []));
+    const list = await fetchAllCharacterRows();
     if (Array.isArray(list)) {
       characters = list.map((row) => ({ ...row, card: parseCard(row) }));
       charactersAt = Date.now();
@@ -1691,7 +1715,8 @@ async function findEngineSoon(name) {
   // 잠깐 열었다 닫은 뒤에 원래 보던 쪽(열려 있던 패널 또는 채팅 목록)을 되돌려 놓는다.
   const chatListOpen = () => {
     const panel = doc.querySelector('[data-component="ChatSidebarPanel"]');
-    return !!panel && panel.getAttribute("aria-hidden") !== "true";
+    // 2.5.3은 사이드바 자리가 닫혀 있어도 마지막에 쓰던 쪽의 aria-hidden이 false로 남으므로, 위쪽 어디에도 숨김 표시가 없어야 「열림」이다.
+    return !!panel && !panel.closest('[aria-hidden="true"]');
   };
   if (place === "sidebar") {
     const setOpen = engine("setSidebarOpen");
