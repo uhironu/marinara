@@ -26,6 +26,99 @@ const observe = (target, callback, options) => {
   return observer;
 };
 
+// 공용 화면 감시자: 예전에는 모듈마다 body 전체를 따로 감시해서 창 하나를 열고 닫을 때 감시자 여러 개가 동시에 깨어났다.
+// 이제 감시자는 하나만 두고, 각 모듈은 자기가 원하는 변화(childList/글자/속성 이름)만 받는다. 각 기록의 위치 확인도 한 번만 한다.
+// subscribe(callback, { childList, characterData, attrs: ["이름", ...] | true, scope: "body" | "root", ignoreMessages })
+//  - scope "body": body 안의 변화만 (기본). "root": 문서 전체.
+//  - ignoreMessages: 채팅 메시지 영역 안의 변화(답장이 써지는 동안 계속 생김)는 받지 않는다.
+const bodyHub = (() => {
+  const subs = new Set();
+  let mo = null;
+  const MESSAGE_AREA = ".mari-messages-scroll, [data-message-id]";
+  const elementOf = (record) => (record.target instanceof Element ? record.target : record.target.parentElement);
+
+  function dispatch(records) {
+    const where = new Array(records.length); // 0 = 아직 안 봄, 1 = body 밖, 2 = body 안, 3 = body 안의 메시지 영역
+    const place = (i) => {
+      if (where[i]) return where[i];
+      const el = elementOf(records[i]);
+      if (!el || !(el === doc.body || doc.body?.contains(el))) return (where[i] = 1);
+      return (where[i] = el.closest(MESSAGE_AREA) ? 3 : 2);
+    };
+    for (const sub of [...subs]) {
+      const mine = [];
+      for (let i = 0; i < records.length; i++) {
+        const record = records[i];
+        if (record.type === "childList") {
+          if (!sub.childList) continue;
+        } else if (record.type === "characterData") {
+          if (!sub.characterData) continue;
+        } else if (!sub.attrs || (sub.attrs !== true && !sub.attrs.has(record.attributeName))) continue;
+        if (sub.scope === "body" || sub.ignoreMessages) {
+          const w = place(i);
+          if (sub.scope === "body" && w === 1) continue;
+          if (sub.ignoreMessages && w === 3) continue;
+        }
+        mine.push(record);
+      }
+      if (!mine.length) continue;
+      try {
+        sub.callback(mine);
+      } catch (error) {
+        marinara.log.warn("MARINARA FRAME: observer callback failed", error);
+      }
+    }
+  }
+
+  function configure() {
+    if (!subs.size) {
+      mo?.disconnect();
+      mo = null;
+      return;
+    }
+    const names = new Set();
+    let anyAttrs = false;
+    let allNames = false;
+    let anyChars = false;
+    for (const sub of subs) {
+      if (sub.characterData) anyChars = true;
+      if (sub.attrs === true) anyAttrs = allNames = true;
+      else if (sub.attrs) {
+        anyAttrs = true;
+        for (const name of sub.attrs) names.add(name);
+      }
+    }
+    const options = { childList: true, subtree: true, characterData: anyChars };
+    if (anyAttrs) {
+      options.attributes = true;
+      if (!allNames) options.attributeFilter = [...names];
+    }
+    if (!mo) mo = new MutationObserver(dispatch);
+    else {
+      const pending = mo.takeRecords(); // 설정을 바꾸는 사이 쌓인 변화를 잃지 않게 먼저 내보낸다
+      if (pending.length) dispatch(pending);
+    }
+    mo.observe(doc.documentElement, options); // 같은 대상에 다시 observe하면 옵션이 바뀐다
+  }
+
+  function subscribe(callback, opts = {}) {
+    const sub = {
+      callback,
+      childList: opts.childList !== false,
+      characterData: !!opts.characterData,
+      attrs: opts.attrs === true ? true : Array.isArray(opts.attrs) ? new Set(opts.attrs) : null,
+      scope: opts.scope || "body",
+      ignoreMessages: !!opts.ignoreMessages,
+    };
+    subs.add(sub);
+    configure();
+    return () => {
+      if (subs.delete(sub)) configure();
+    };
+  }
+  return { subscribe };
+})();
+
 /** Small element builder: h("div", { class: "x", onClick }, child, "text"). */
 function h(tag, props, ...children) {
   const el = doc.createElement(tag);
@@ -677,7 +770,7 @@ function refresh() {
     else button.removeAttribute("aria-current");
   }
   renderTasks();
-  highlightQuotes();
+  queueHighlight();
   trackScreen();
 }
 const queueRefresh = () => {
@@ -691,15 +784,23 @@ const queueRefresh = () => {
 
 const QUOTE = /「[^」\n]{1,200}」|『[^』\n]{1,200}』/g;
 const canHighlight = typeof CSS !== "undefined" && "highlights" in CSS && typeof Highlight !== "undefined";
-function highlightQuotes() {
-  if (!canHighlight) return;
+// 메시지마다 (글 내용 → 범위들)을 기억해 두고, 바뀐 메시지만 다시 훑는다. 예전에는 창을 열고 닫거나 글이 써질 때마다
+// 모든 메시지의 글자를 처음부터 끝까지 다시 훑어서 채팅이 길수록 버벅였다.
+const quoteCache = new WeakMap(); // 메시지 글 요소 → { text, ranges }
+let quoteSeen = []; // 지난번에 칠한 메시지 글 요소들
+let quoteDisposed = false;
+function quoteRangesOf(content) {
+  const text = content.textContent || "";
+  const hit = quoteCache.get(content);
+  // 글이 같아도 React가 글 노드를 바꿔 끼웠으면 범위가 끊어지므로, 범위가 아직 이 메시지 안에 붙어 있는지도 본다.
+  if (hit && hit.text === text && hit.ranges.every((r) => r.startContainer.isConnected && content.contains(r.startContainer))) return { ranges: hit.ranges, fresh: false };
   const ranges = [];
-  for (const content of doc.querySelectorAll(".mari-message-content")) {
+  if (text.includes("「") || text.includes("『")) {
     const walker = doc.createTreeWalker(content, NodeFilter.SHOW_TEXT);
     for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-      const text = node.nodeValue;
-      if (!text || (!text.includes("「") && !text.includes("『"))) continue;
-      for (const match of text.matchAll(QUOTE)) {
+      const value = node.nodeValue;
+      if (!value || (!value.includes("「") && !value.includes("『"))) continue;
+      for (const match of value.matchAll(QUOTE)) {
         const range = new Range();
         range.setStart(node, match.index);
         range.setEnd(node, match.index + match[0].length);
@@ -707,20 +808,65 @@ function highlightQuotes() {
       }
     }
   }
+  quoteCache.set(content, { text, ranges });
+  return { ranges, fresh: true };
+}
+function highlightQuotes() {
+  if (!canHighlight || quoteDisposed) return;
+  const contents = [...doc.querySelectorAll(".mari-message-content")];
+  const ranges = [];
+  let changed = contents.length !== quoteSeen.length;
+  contents.forEach((content, i) => {
+    const got = quoteRangesOf(content);
+    if (got.fresh || quoteSeen[i] !== content) changed = true;
+    ranges.push(...got.ranges);
+  });
+  if (!changed) return; // 아무 메시지도 안 바뀌었으면 다시 칠하지 않는다
+  quoteSeen = contents;
   CSS.highlights.set("mf-quote", new Highlight(...ranges));
 }
-if (canHighlight) cleanups.push(() => CSS.highlights.delete("mf-quote"));
+// 화면 전환 직후(창이 움직이는 동안)에는 피하고, 브라우저가 한가할 때 한 번만 칠한다.
+let quoteTimer = 0;
+function queueHighlight() {
+  if (!canHighlight || quoteTimer || quoteDisposed) return;
+  quoteTimer = marinara.setTimeout(() => {
+    quoteTimer = 0;
+    const run = () => {
+      if (!quoteDisposed) highlightQuotes();
+    };
+    if (typeof requestIdleCallback === "function") requestIdleCallback(run, { timeout: 1500 });
+    else run(); // 아이폰 사파리 등 requestIdleCallback이 없는 곳
+  }, 400);
+}
+if (canHighlight)
+  cleanups.push(() => {
+    quoteDisposed = true;
+    quoteSeen = [];
+    CSS.highlights.delete("mf-quote");
+  });
 
 // ── Start ──
 
-observe(doc.body, (records) => {
-  for (const record of records) {
-    const target = record.target instanceof Element ? record.target : record.target.parentElement;
-    if (target?.closest("#mf-root, .mf-home")) continue;
-    queueRefresh();
-    return;
-  }
-}, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ["aria-pressed", "data-active", "aria-hidden"] });
+cleanups.push(
+  bodyHub.subscribe(
+    (records) => {
+      let onlyText = false;
+      for (const record of records) {
+        const target = record.target instanceof Element ? record.target : record.target.parentElement;
+        if (target?.closest("#mf-root, .mf-home")) continue;
+        // 답장이 써지는 동안 생기는 메시지 글자 변화는 인용 표시만 다시 하면 된다. 화면 전체를 다시 살필 필요는 없다.
+        if (target?.closest(".mari-message-content")) {
+          onlyText = true;
+          continue;
+        }
+        queueRefresh();
+        return;
+      }
+      if (onlyText) queueHighlight();
+    },
+    { childList: true, characterData: true, attrs: ["aria-pressed", "data-active", "aria-hidden"] },
+  ),
+);
 
 renderNote();
 applyCover();
@@ -1447,19 +1593,20 @@ function refreshShelf() {
     personaHeroKey = "";
   }
 }
-observe(
-  doc.body,
-  (records) => {
-    if (shelfQueued) return;
-    for (const record of records) {
-      const target = record.target instanceof Element ? record.target : record.target.parentElement;
-      if (target?.closest(".mf-ui, .mf-home")) continue;
-      shelfQueued = true;
-      marinara.setTimeout(refreshShelf, 120);
-      return;
-    }
-  },
-  { childList: true, subtree: true },
+cleanups.push(
+  bodyHub.subscribe(
+    (records) => {
+      if (shelfQueued) return;
+      for (const record of records) {
+        const target = record.target instanceof Element ? record.target : record.target.parentElement;
+        if (target?.closest(".mf-ui, .mf-home")) continue;
+        shelfQueued = true;
+        marinara.setTimeout(refreshShelf, 120);
+        return;
+      }
+    },
+    { childList: true, ignoreMessages: true },
+  ),
 );
 refreshShelf();
 
@@ -1982,16 +2129,21 @@ function refreshPlatform() {
   void renderMe();
   if (root.dataset.mfScreen === "home") void renderPlatform();
 }
-observe(doc.body, (records) => {
-  for (const record of records) {
-    const target = record.target instanceof Element ? record.target : record.target.parentElement;
-    if (target?.closest("#mf-root, .mf-home, .mf-ui")) continue;
-    if (platQueued) return;
-    platQueued = true;
-    marinara.setTimeout(refreshPlatform, 200);
-    return;
-  }
-}, { childList: true, subtree: true, attributes: true, attributeFilter: ["aria-hidden", "data-active"] });
+cleanups.push(
+  bodyHub.subscribe(
+    (records) => {
+      for (const record of records) {
+        const target = record.target instanceof Element ? record.target : record.target.parentElement;
+        if (target?.closest("#mf-root, .mf-home, .mf-ui")) continue;
+        if (platQueued) return;
+        platQueued = true;
+        marinara.setTimeout(refreshPlatform, 200);
+        return;
+      }
+    },
+    { childList: true, attrs: ["aria-hidden", "data-active"], ignoreMessages: true },
+  ),
+);
 
 initSeen();
 applyCover();
@@ -4417,16 +4569,21 @@ function refreshPhone() {
     else button.removeAttribute("aria-current");
   }
 }
-observe(doc.body, (records) => {
-  for (const record of records) {
-    const target = record.target instanceof Element ? record.target : record.target.parentElement;
-    if (target?.closest(".mf-mtabs, .mf-mpage")) continue;
-    if (phoneQueued) return;
-    phoneQueued = true;
-    marinara.setTimeout(refreshPhone, 150);
-    return;
-  }
-}, { childList: true, subtree: true, attributes: true, attributeFilter: ["aria-hidden", "data-active"] });
+cleanups.push(
+  bodyHub.subscribe(
+    (records) => {
+      for (const record of records) {
+        const target = record.target instanceof Element ? record.target : record.target.parentElement;
+        if (target?.closest(".mf-mtabs, .mf-mpage")) continue;
+        if (phoneQueued) return;
+        phoneQueued = true;
+        marinara.setTimeout(refreshPhone, 150);
+        return;
+      }
+    },
+    { childList: true, attrs: ["aria-hidden", "data-active"], ignoreMessages: true },
+  ),
+);
 listen(window, "resize", () => refreshPhone());
 listen(doc, "keydown", (event) => {
   if (event.key === "Escape" && phonePage && !doc.querySelector(".mf-crop")) closePhonePage();
@@ -4682,7 +4839,7 @@ listen(doc, "click", (event) => {
   let panelOpen = false;
   let settingsView = false;
   let pickMode = false;
-  let bodyObserver = null, bodyAttrObserver = null;
+  let bodyObserver = null, bodyAttrObserver = null, bodyUnsub = null;
   let hideStyleTag = null;
   let fab = null, topbarBtn = null, panel = null, itemsBox = null, settingsBox = null, emptyMsg = null;
   let pickHint = null, pickHighlight = null;
@@ -5996,11 +6153,16 @@ listen(doc, "click", (event) => {
       const nodes = [...rec.addedNodes, ...rec.removedNodes];
       return nodes.length > 0 && nodes.every((n) => n instanceof Element && n.matches("[data-exd]"));
     };
-    bodyObserver = new MutationObserver((records) => {
+    const onBodyChange = (records) => {
       if (records.every(isOurRecord)) return;
       wake(300);
-    });
-    bodyObserver.observe(document.documentElement, { childList: true, subtree: true });
+    };
+    // MARINARA FRAME: 공용 감시자(bodyHub)가 있으면 그걸 쓰고, 없으면 원래대로 따로 감시한다. (업스트림 재병합 시 이 부분만 확인)
+    if (typeof bodyHub !== "undefined") bodyUnsub = bodyHub.subscribe(onBodyChange, { childList: true, scope: "root", ignoreMessages: true });
+    else {
+      bodyObserver = new MutationObserver(onBodyChange);
+      bodyObserver.observe(document.documentElement, { childList: true, subtree: true });
+    }
     // 모바일 확장이 채팅방 전체화면을 켜고 끌 때처럼 body 클래스만 바뀌는 경우(상단 바 숨김 → 서랍 자리 이동)
     bodyAttrObserver = new MutationObserver(() => wake(300));
     bodyAttrObserver.observe(document.body, { attributes: true, attributeFilter: ["class"] });
@@ -6022,6 +6184,8 @@ listen(doc, "click", (event) => {
     clearTimeout(scanTimer);
     scanTimer = null;
     bodyObserver?.disconnect();
+    bodyUnsub?.();
+    bodyUnsub = null;
     bodyAttrObserver?.disconnect();
     unanchorAll();
     releaseAll();
@@ -6368,7 +6532,9 @@ async function loadState() {
 
 let saveTimer = 0;
 let saving = false;
+let logRev = 0; // 가계부 기록이 바뀔 때마다 올라가는 번호(영수증 버튼 색인을 새로 만들 때 쓴다)
 function markDirty(...keys) {
+  if (keys.includes("log")) logRev++;
   for (const key of keys) state.dirty.add(key);
   if (saveTimer) return;
   saveTimer = marinara.setTimeout(() => {
@@ -7798,14 +7964,44 @@ function turnLevel(g) {
 const LEVEL_COLOR = { lo: "#1d9a6c", mid: "#9aa0ad", hi: "#d9772b" };
 
 // 화면에 보이는 답장(지금 리롤)의 턴 묶음
+// 영수증 버튼은 화면이 바뀔 때마다 보이는 메시지 전부에 대해 이 함수를 부른다. 예전에는 그때마다 가계부 기록(최대 4000건)을
+// 두 번씩 처음부터 걸러서 채팅이 길수록 느려졌다. 이제 기록이 바뀔 때만 색인을 다시 만들고, 메시지별 결과도 기억해 둔다.
+// (돌려주는 값은 읽기만 한다. 고치면 안 된다.)
+let turnIdx = { key: "", byMsg: new Map(), byGroup: new Map(), cache: new Map() };
+function ensureTurnIndex() {
+  const last = state.log[state.log.length - 1];
+  const key = `${logRev}:${state.log.length}:${last ? last[E.key] : ""}`;
+  if (turnIdx.key === key) return turnIdx;
+  const byMsg = new Map();
+  const byGroup = new Map();
+  for (const e of state.log) {
+    if (e[E.msg] && e[E.kind] === "chat") {
+      const list = byMsg.get(e[E.msg]);
+      if (list) list.push(e);
+      else byMsg.set(e[E.msg], [e]);
+    }
+    const gk = groupKeyOf(e);
+    if (gk) {
+      const list = byGroup.get(gk);
+      if (list) list.push(e);
+      else byGroup.set(gk, [e]);
+    }
+  }
+  return (turnIdx = { key, byMsg, byGroup, cache: new Map() });
+}
 function turnForMessage(msgId) {
-  const chats = state.log.filter((e) => e[E.msg] === msgId && e[E.kind] === "chat");
-  if (!chats.length) return null;
+  const idx = ensureTurnIndex();
   const swipe = activeSwipe.get(msgId);
-  const main = (swipe != null && chats.filter((e) => (e[E.x]?.s ?? 0) === swipe).pop()) || chats.reduce((a, b) => (b[E.t] > a[E.t] ? b : a));
-  const key = groupKeyOf(main);
-  const { groups } = turnGroups(state.log.filter((e) => groupKeyOf(e) === key));
-  return groups[0] || null;
+  const cacheKey = `${msgId}|${swipe ?? ""}`;
+  if (idx.cache.has(cacheKey)) return idx.cache.get(cacheKey);
+  let result = null;
+  const chats = idx.byMsg.get(msgId);
+  if (chats?.length) {
+    const main = (swipe != null && chats.filter((e) => (e[E.x]?.s ?? 0) === swipe).pop()) || chats.reduce((a, b) => (b[E.t] > a[E.t] ? b : a));
+    result = turnGroups(idx.byGroup.get(groupKeyOf(main)) || []).groups[0] || null;
+  }
+  idx.cache.set(cacheKey, result);
+  return result;
 }
 
 /* ───────────── 기억서재 ───────────── */
@@ -11176,9 +11372,13 @@ async function boot() {
   await loadState();
   if (akbDisposed) return;
   installFetchWatch();
-  const observer = new MutationObserver(queueDom);
-  observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["aria-hidden"] });
-  onCleanup(() => observer.disconnect());
+  // MARINARA FRAME: 공용 감시자(bodyHub)가 있으면 그걸 쓰고, 없으면 원래대로 따로 감시한다. (업스트림 재병합 시 이 부분만 확인)
+  if (typeof bodyHub !== "undefined") onCleanup(bodyHub.subscribe(queueDom, { childList: true, attrs: ["aria-hidden"] }));
+  else {
+    const observer = new MutationObserver(queueDom);
+    observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["aria-hidden"] });
+    onCleanup(() => observer.disconnect());
+  }
   const onOpenLedger = () => (ui.open ? closeLedger() : openLedger());
   const onGoHome = () => {
     closeLedger();
