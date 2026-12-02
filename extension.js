@@ -6129,11 +6129,24 @@ function usd(n) {
   if (Math.abs(v) < 1) return `$${v.toFixed(3)}`;
   return `$${v.toFixed(2)}`;
 }
+function cny(n) {
+  const v = Number(n) || 0;
+  if (v === 0) return "¥0";
+  const a = Math.abs(v);
+  return `${v < 0 ? "−" : ""}¥${a < 0.01 ? a.toFixed(4) : a < 1 ? a.toFixed(3) : a.toFixed(2)}`;
+}
 function money(amount, currency) {
   if (currency === "USD") return usd(amount);
-  if (currency === "CNY") return `¥${(Number(amount) || 0).toFixed(2)}`;
+  if (currency === "CNY") return cny(amount);
   return won(amount);
 }
+const curSymbol = (currency) => (currency === "USD" ? "$" : currency === "CNY" ? "¥" : "원");
+const CURRENCY_CHIPS = [["KRW", "원"], ["USD", "달러"], ["CNY", "위안"]];
+// 화면에 크게 보이는 돈은 「표시 통화」(기본 위안)로, 작은 줄에는 다른 쪽(₩)을 보조로 보여 준다.
+// 가계부 기록은 원화(krw)로 저장되어 있어서, 보여 줄 때만 지금 환율로 바꾼다.
+const showCny = () => (state.cfg?.display || "cny") === "cny";
+const disp = (krw) => (showCny() ? cny((Number(krw) || 0) / (Number(state.cfg?.fx?.cny) || 194)) : won(krw));
+const dispSub = (krw) => (showCny() ? won(krw) : usd((Number(krw) || 0) / (Number(state.cfg?.fx?.usd) || 1410)));
 function timeText(t) {
   const d = new Date(t);
   return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
@@ -6290,6 +6303,7 @@ function defaultCfg() {
     installedAt: Date.now(),
     accounts: [],
     fx: { mode: "auto", usd: 1410, cny: 194, at: 0 },
+    display: "cny", // 큰 금액을 보여 줄 통화: "cny"(위안) | "krw"(원)
     budget: { month: 0, day: 0 },
     alertPct: 20,
     alerted: {},
@@ -6306,7 +6320,7 @@ function newAccount(type) {
     type,
     name: base.label,
     mode: base.auto ? "auto" : "manual",
-    currency: type === "vertex" ? "KRW" : "USD",
+    currency: type === "vertex" ? "KRW" : type === "newapi" ? "CNY" : "USD",
     key: "",
     baseUrl: type === "newapi" ? "" : "",
     region: "global",
@@ -6856,13 +6870,32 @@ function siteGroupMultiplier(account, item, catalog) {
   return Number.isFinite(Number(ratios.default)) ? Number(ratios.default) : 1;
 }
 
+// LinkAPI는 잔액·단가를 위안으로 보여 주고 $1 크레딧 = ¥1(/api/status: quota_display_type=CNY, usd_exchange_rate=1)이라서,
+// 따로 고르지 않았으면 「$1 = ¥1」로 본다. 다른 사이트는 예전처럼 「$ 그대로」.
+function siteRateModeOf(account) {
+  if (account?.siteRateMode) return account.siteRateMode;
+  return siteOriginFor(account) === LINKAPI_ORIGIN ? "cny" : "usd";
+}
+
+// 사이트가 알려 주는 잔액(크레딧 숫자)을 진짜 돈 단위로 바꾼다. 「$1 = ¥1」이면 그 숫자가 곧 위안이다.
+function normalizeSiteBalance(account, result) {
+  if (!result || !usesSitePricing(account) || result.currency !== "USD") return result;
+  const mode = siteRateModeOf(account);
+  if (mode === "cny") return { ...result, currency: "CNY" };
+  if (mode === "custom") {
+    const mult = siteRateMultiplier(account);
+    return { ...result, balance: result.balance * mult, granted: result.granted ? result.granted * mult : result.granted };
+  }
+  return result;
+}
+
 function siteRateMultiplier(account) {
-  if (account?.siteRateMode === "cny") {
+  if (siteRateModeOf(account) === "cny") {
     const usdRate = Number(state.cfg?.fx?.usd) || 1410;
     const cnyRate = Number(state.cfg?.fx?.cny) || 194;
     return cnyRate / usdRate;
   }
-  if (account?.siteRateMode === "custom") return Math.max(0.0001, Number(account.siteRateMult) || 1);
+  if (siteRateModeOf(account) === "custom") return Math.max(0.0001, Number(account.siteRateMult) || 1);
   return 1;
 }
 
@@ -7167,6 +7200,25 @@ function refreshAutoPrices(targetAccount = null) {
   return changed;
 }
 
+// 예전 가계부는 LinkAPI도 「$ 그대로」·달러 통화로 계산해서 위안 사이트의 잔액·금액이 7배쯤 어긋났다.
+// 환산을 한 번도 고르지 않은 LinkAPI 계좌만 「$1 = ¥1」·위안 통화로 맞추고, 지난 기록을 다시 계산한 뒤 알려 준다. (딱 한 번)
+function migrateLinkapiYuan(accounts) {
+  const fixed = [];
+  for (const account of accounts) {
+    if (account.siteRateMode || siteOriginFor(account) !== LINKAPI_ORIGIN) continue;
+    account.siteRateMode = "cny";
+    if (account.mode === "manual" && account.currency === "USD") account.currency = "CNY"; // 적어 둔 잔액 숫자는 그대로 위안으로
+    fixed.push(account);
+  }
+  if (!fixed.length) return;
+  for (const account of fixed) {
+    refreshAutoPrices(account);
+    repriceAccount(account.id, true);
+  }
+  saveCfg();
+  showToast("LinkAPI를 위안(¥) 기준으로 맞췄어요", `${fixed.map((a) => a.name).join(", ")}: 환산 「$1 = ¥1」, 지난 기록도 다시 계산했어요. 설정에서 바꿀 수 있어요.`);
+}
+
 async function autoPriceAll(force = false) {
   if (!state.cfg?.setup) return;
   if (force) autoTried.clear();
@@ -7174,6 +7226,7 @@ async function autoPriceAll(force = false) {
   const origins = [...new Set(siteAccounts.map(siteOriginFor).filter(Boolean))];
   await Promise.all(origins.map((o) => loadSitePricing(o, siteAccounts.find((a) => siteOriginFor(a) === o), force)));
   const fresh = await loadOpenRouterModels(force);
+  migrateLinkapiYuan(siteAccounts);
   if (fresh || origins.length) refreshAutoPrices();
   for (const account of siteAccounts) repriceMissing(account.id);
   const seen = new Set();
@@ -7941,7 +7994,7 @@ async function refreshBalances(force) {
       if (account.mode !== "auto" || (!account.key && !(account.groups || []).length)) continue;
       if (!force && account.auto?.at && Date.now() - account.auto.at < 2 * 60000) continue;
       try {
-        const result = await fetchBalance(account, force);
+        const result = normalizeSiteBalance(account, await fetchBalance(account, force));
         if (result.granted && !account.start) account.start = result.granted;
         account.auto = { ...result, at: Date.now(), error: "" };
       } catch (error) {
@@ -8225,7 +8278,7 @@ function allHero() {
   const from = dayStart(`${monthKey()}-01`);
   const month = spentKrw(null, from, Date.now() + 1);
   const hero = h("div.akb-hero");
-  hero.append(h("p.akb-k", null, "이번 달 모든 계좌에서 나간 돈"), h("div.akb-amount", null, num(month), h("span", null, "원")), h("p.akb-sub", null, `${usd(month / state.cfg.fx.usd)}`));
+  hero.append(h("p.akb-k", null, "이번 달 모든 계좌에서 나간 돈"), h("div.akb-amount", null, showCny() ? disp(month) : [num(month), h("span", null, "원")]), h("p.akb-sub", null, dispSub(month)));
   const list = h("div.akb-wlist");
   for (const account of state.cfg.accounts) {
     const bal = account.type === "copilot" ? null : balanceOf(account);
@@ -8241,7 +8294,7 @@ function allHero() {
         "span.akb-r",
         null,
         h("b", null, bal ? money(bal.amount, bal.currency) : "—"),
-        h("small", null, `${bal && bal.currency !== "KRW" ? `약 ${won(toKrw(bal.amount, bal.currency))}, ` : ""}이번 달 ${won(monthSpent)}`),
+        h("small", null, `${bal && bal.currency !== "KRW" ? `약 ${won(toKrw(bal.amount, bal.currency))}, ` : ""}이번 달 ${disp(monthSpent)}`),
       );
     list.append(
       h("button.akb-wl", { type: "button", onClick: () => openLedger(account.id) }, accountBadge(account), h("span.akb-wl-t", null, h("b", null, account.name), sub), right),
@@ -8372,9 +8425,9 @@ function statsRow(acctId) {
   return h(
     "div.akb-stats",
     null,
-    h("div", null, h("p", null, "오늘"), h("strong", null, won(todayKrw)), h("small", null, `${usd(todayKrw / state.cfg.fx.usd)}, ${todayEntries.length}번 호출`)),
-    h("div", null, h("p", null, "이번 달"), h("strong", null, won(monthKrw)), h("small", null, usd(monthKrw / state.cfg.fx.usd))),
-    h("div", null, h("p", null, "캐시로 아낀 돈"), h("strong.akb-green", null, won(saved)), h("small", null, "이번 달")),
+    h("div", null, h("p", null, "오늘"), h("strong", null, disp(todayKrw)), h("small", null, `${dispSub(todayKrw)}, ${todayEntries.length}번 호출`)),
+    h("div", null, h("p", null, "이번 달"), h("strong", null, disp(monthKrw)), h("small", null, dispSub(monthKrw))),
+    h("div", null, h("p", null, "캐시로 아낀 돈"), h("strong.akb-green", null, disp(saved)), h("small", null, "이번 달")),
   );
 }
 
@@ -8434,7 +8487,7 @@ function chatRanking(acctId) {
   const max = rows[0][1] || 1;
   const box = h("div.akb-rank", null, h("p.akb-sec-h", null, h("b", null, "이번 달 채팅방 순위")));
   rows.forEach(([chat, krw], i) => {
-    box.append(h("div.akb-rank-row", null, h("span.akb-rank-n", null, String(i + 1)), h("span.akb-rank-name", null, chatName(chat)), h("span.akb-rank-bar", null, h("i", { style: { width: `${(krw / max) * 100}%` } })), h("b", null, won(krw))));
+    box.append(h("div.akb-rank-row", null, h("span.akb-rank-n", null, String(i + 1)), h("span.akb-rank-name", null, chatName(chat)), h("span.akb-rank-bar", null, h("i", { style: { width: `${(krw / max) * 100}%` } })), h("b", null, disp(krw))));
   });
   return box;
 }
@@ -8461,7 +8514,7 @@ function entryRow(e) {
     clickable ? { type: "button", onClick: () => openReceipt(e[E.msg], e[E.chat]) } : null,
     h("span.akb-rowic", { style: { color: meta.color, background: `color-mix(in srgb, ${meta.color} 12%, white)` } }, icon(meta.icon, 17)),
     h("span.akb-row-t", null, h("b", null, title), h("small", null, timeText(e[E.t]), " · ", ...parts)),
-    h("span.akb-row-m", null, h("b", null, e[E.usd] < 0 ? "—" : won(e[E.krw])), h("small", null, e[E.usd] < 0 ? "" : usd(e[E.usd]))),
+    h("span.akb-row-m", null, h("b", null, e[E.usd] < 0 ? "—" : disp(e[E.krw])), h("small", null, e[E.usd] < 0 ? "" : showCny() ? won(e[E.krw]) : usd(e[E.usd]))),
   );
   return row;
 }
@@ -8498,7 +8551,7 @@ function amountCell(g) {
   return h(
     "span.akb-row-m",
     null,
-    h("b", null, h("i.akb-lv", { style: { background: LEVEL_COLOR[level] } }), won(g.krw)),
+    h("b", null, h("i.akb-lv", { style: { background: LEVEL_COLOR[level] } }), disp(g.krw)),
     g.unpriced ? h("small.akb-bad", null, "일부 단가 없음") : h("small", null, usd(dollars)),
   );
 }
@@ -8532,7 +8585,7 @@ function looseRow(dayK, entries) {
     },
     h("span.akb-rowic.is-loose", null, icon("dots", 17)),
     h("span.akb-row-t", null, h("b", null, "답장 밖에서 쓴 돈"), h("small", null, `어느 답장에도 안 묶인 호출 · ${entries.length}번`)),
-    h("span.akb-row-m", null, h("b", null, won(krw)), unpriced ? h("small.akb-bad", null, "일부 단가 없음") : h("small", null, open ? "접기" : "펼치기")),
+    h("span.akb-row-m", null, h("b", null, disp(krw)), unpriced ? h("small.akb-bad", null, "일부 단가 없음") : h("small", null, open ? "접기" : "펼치기")),
   );
   if (!open) return [head];
   return [head, h("div.akb-loose", null, ...entries.sort((a, b) => b[E.t] - a[E.t]).slice(0, 60).map(entryRow))];
@@ -8594,7 +8647,7 @@ function ledgerView(account) {
     const items = days.get(k).sort((a, b) => b.t - a.t);
     const total = items.reduce((n, i) => n + i.krw, 0);
     const label = k === todayKey ? `오늘, ${dateText(dayStart(k))}` : k === yesterday ? `어제, ${dateText(dayStart(k))}` : dateText(dayStart(k), true);
-    box.append(h("div.akb-day-h", null, h("span", null, label), h("span", null, won(total))));
+    box.append(h("div.akb-day-h", null, h("span", null, label), h("span", null, disp(total))));
     const list = h("div.akb-rows");
     for (const item of items.slice(0, 80)) list.append(...[item.node()].flat());
     if (items.length > 80) list.append(h("p.akb-hint", null, `이 날 기록 ${items.length - 80}개 더 있음`));
@@ -8665,7 +8718,7 @@ function calendarView(account) {
       "div.akb-cal-top",
       null,
       h("h3", null, `${y}년 ${m}월`),
-      h("p", null, "합계 ", h("b", null, won(total)), `, ${usd(total / state.cfg.fx.usd)}`),
+      h("p", null, "합계 ", h("b", null, disp(total)), `, ${dispSub(total)}`),
       h("div.akb-cal-nav", null, h("button", { type: "button", "aria-label": "이전 달", onClick: () => shift(-1) }, icon("left", 16)), h("button", { type: "button", "aria-label": "다음 달", onClick: () => shift(1) }, icon("right", 16))),
     ),
   );
@@ -8692,7 +8745,7 @@ function calendarView(account) {
         },
         h("span.akb-n", null, String(d.d)),
         d.cachePct !== null ? h("span.akb-c" + (d.cachePct < 50 ? ".is-low" : ""), null, `캐시 ${d.cachePct}%`) : null,
-        h("span.akb-v", null, d.krw > 0 ? h("span", null, num(d.krw), h("span.akb-u", null, "원")) : "—"),
+        h("span.akb-v", null, d.krw > 0 ? (showCny() ? h("span", null, disp(d.krw)) : h("span", null, num(d.krw), h("span.akb-u", null, "원"))) : "—"),
       ),
     );
   }
@@ -8724,11 +8777,11 @@ function dayDetail(acctId, key) {
     else byKind[kindOf(e)] = (byKind[kindOf(e)] || 0) + krw;
   }
   const box = h("div.akb-dd");
-  box.append(h("div.akb-dd-top", null, h("h4", null, dateText(from, true)), h("strong", null, won(total), h("small", null, usd(total / state.cfg.fx.usd)))));
+  box.append(h("div.akb-dd-top", null, h("h4", null, dateText(from, true)), h("strong", null, disp(total), h("small", null, dispSub(total)))));
   const list = h("ul");
-  for (const [chat, krw] of [...byChat.entries()].sort((a, b) => b[1] - a[1])) list.append(h("li", null, h("span", null, chatName(chat)), h("b", null, won(krw))));
-  for (const [kind, krw] of Object.entries(byKind)) list.append(h("li", null, h("span", null, KIND[kind].label), h("b", null, won(krw))));
-  list.append(h("li", null, h("span", null, "캐시로 아낀 돈"), h("b.akb-green", null, won(saved))));
+  for (const [chat, krw] of [...byChat.entries()].sort((a, b) => b[1] - a[1])) list.append(h("li", null, h("span", null, chatName(chat)), h("b", null, disp(krw))));
+  for (const [kind, krw] of Object.entries(byKind)) list.append(h("li", null, h("span", null, KIND[kind].label), h("b", null, disp(krw))));
+  list.append(h("li", null, h("span", null, "캐시로 아낀 돈"), h("b.akb-green", null, disp(saved))));
   if (!entries.length) list.append(h("li", null, h("span", null, "이 날은 기록이 없어요"), h("b", null, "")));
   box.append(list);
   return box;
@@ -8843,7 +8896,15 @@ function commonSettings() {
     "div.akb-rates",
     null,
     h("div", null, h("span", null, "1달러"), fx.mode === "auto" ? h("b", null, won(fx.usd)) : numberInput(fx.usd, (v) => ((fx.usd = v || fx.usd), saveCfg()), "원")),
-    h("div", null, h("span", null, "1위안 (딥시크)"), fx.mode === "auto" ? h("b", null, won(fx.cny)) : numberInput(fx.cny, (v) => ((fx.cny = v || fx.cny), saveCfg()), "원")),
+    h("div", null, h("span", null, "1위안"), fx.mode === "auto" ? h("b", null, won(fx.cny)) : numberInput(fx.cny, (v) => ((fx.cny = v || fx.cny), saveCfg()), "원")),
+  );
+  box.append(
+    h(
+      "section.akb-sec",
+      null,
+      h("h3", null, "금액 표시"),
+      field("큰 금액 단위", "영수증·가계부에 크게 보일 통화예요. 작은 글씨에는 다른 쪽을 같이 보여요", chips([["cny", "위안 ¥"], ["krw", "원 ₩"]], cfg.display || "cny", (v) => ((cfg.display = v), saveCfg(), renderPanel()))),
+    ),
   );
   box.append(
     h(
@@ -9146,7 +9207,7 @@ function priceSection(account) {
         "달러 그대로($1=$1) 또는 중국 중계 표준 충전($1 크레딧=¥1)",
         chips(
           [["usd", "$1 그대로"], ["cny", "$1 = ¥1"], ["custom", "직접 배율"]],
-          account.siteRateMode || "usd",
+          siteRateModeOf(account),
           (v) => {
             account.siteRateMode = v;
             refreshAutoPrices(account);
@@ -9156,7 +9217,7 @@ function priceSection(account) {
           },
         ),
       ),
-      account.siteRateMode === "custom"
+      siteRateModeOf(account) === "custom"
         ? field(
             "직접 환산 배율",
             "예: $1 크레딧을 $0.2에 충전했다면 0.2",
@@ -9405,9 +9466,9 @@ function accountSettings(account) {
     );
   }
   if (account.type !== "copilot") {
-    if (account.mode === "manual") basic.append(field("통화", "콘솔에 보이는 단위", chips([["KRW", "원"], ["USD", "달러"]], account.currency, (v) => set({ currency: v }))));
+    if (account.mode === "manual") basic.append(field("통화", "콘솔에 보이는 단위", chips(CURRENCY_CHIPS, account.currency, (v) => set({ currency: v }))));
     if (!isPool(account)) {
-      basic.append(field("처음 받은 크레딧", "남은 비율과 알림의 기준이에요", numberInput(account.start, (v) => set({ start: v }, false), account.currency === "USD" ? "$" : account.currency === "CNY" ? "¥" : "원")));
+      basic.append(field("처음 받은 크레딧", "남은 비율과 알림의 기준이에요", numberInput(account.start, (v) => set({ start: v }, false), curSymbol(account.currency))));
       const date = h("input", { type: "date", value: account.expiry || "" });
       date.addEventListener("change", () => set({ expiry: date.value }, false));
       basic.append(field("만료일", null, h("span.akb-inp.is-left", null, date)));
@@ -9543,7 +9604,7 @@ function openFixSheet(account) {
     const box = h("div");
     const input = h("input", { type: "number", inputmode: "decimal", step: "any", placeholder: bal ? String(Math.round(bal.amount)) : "" });
     const cmp = h("div.akb-cmp");
-    const unit = account.currency === "USD" ? "$" : "원";
+    const unit = curSymbol(account.currency);
     const update = () => {
       const v = Number(input.value);
       cmp.replaceChildren(
@@ -9750,12 +9811,12 @@ function accountForm(draft, compact) {
     box.append(h("p.akb-hint", null, "키는 이 마리나라 서버에만 저장되고 잔액 확인에만 써요. 백업 파일에는 들어가지 않아요."));
   }
   if (draft.mode === "manual" && draft.type !== "copilot") {
-    const unit = draft.currency === "USD" ? "$" : "원";
-    if (draft.type !== "vertex") box.append(field("통화", null, chips([["KRW", "원"], ["USD", "달러"]], draft.currency, (v) => ((draft.currency = v), rerender()))));
+    const unit = curSymbol(draft.currency);
+    if (draft.type !== "vertex") box.append(field("통화", null, chips(CURRENCY_CHIPS, draft.currency, (v) => ((draft.currency = v), rerender()))));
     box.append(field("지금 남은 크레딧", draft.type === "vertex" ? "구글 클라우드 콘솔 → 결제 → 크레딧에서 볼 수 있어요" : null, numberInput(draft.anchor?.amount, (v) => (draft.anchor = v ? { amount: v, at: Date.now() } : null), unit)));
   }
   if (draft.type !== "copilot") {
-    const unit = (draft.mode === "auto" ? "USD" : draft.currency) === "USD" ? "$" : "원";
+    const unit = curSymbol(draft.mode === "auto" ? (usesSitePricing(draft) && siteRateModeOf(draft) === "cny" ? "CNY" : "USD") : draft.currency);
     box.append(field("처음 받은 크레딧", "모르면 비워 두세요", numberInput(draft.start, (v) => (draft.start = v), unit)));
     const date = h("input", { type: "date", value: draft.expiry || "" });
     date.addEventListener("change", () => (draft.expiry = date.value));
@@ -10034,11 +10095,11 @@ function renderReceipt(drawer, { main, swipes, peek, chatId }) {
       h(
         "div.akb-rc-big",
         null,
-        h("strong", null, h("i.akb-lv.is-big", { style: { background: LEVEL_COLOR[lv.level] } }), won(total)),
+        h("strong", null, h("i.akb-lv.is-big", { style: { background: LEVEL_COLOR[lv.level] } }), disp(total)),
         h(
           "small",
           null,
-          h("span", null, `${usd(total / (mv.rate || state.cfg.fx.usd))} · `, h("span", { class: lv.level === "hi" && base ? "akb-warm" : "" }, compare)),
+          h("span", null, `${showCny() ? won(total) : usd(total / (mv.rate || state.cfg.fx.usd))} · `, h("span", { class: lv.level === "hi" && base ? "akb-warm" : "" }, compare)),
           bal ? h("span.akb-rc-bal", null, h("b", null, `${mv.account.name} ${money(bal.amount, bal.currency)}`), " 남음") : null,
         ),
       ),
@@ -10062,10 +10123,10 @@ function renderReceipt(drawer, { main, swipes, peek, chatId }) {
       null,
       h("span.akb-eic", { style: { background: KIND[kind].color } }, icon(KIND[kind].icon, 17)),
       h("span.akb-el-t", null, h("b", null, title), h("small", null, sub)),
-      krw === null ? noPrice(entry) : h("span.akb-el-m", null, h("b", null, won(krw)), h("small", null, krw && total ? `${Math.round((krw / total) * 100)}%` : "")),
+      krw === null ? noPrice(entry) : h("span.akb-el-m", null, h("b", null, disp(krw)), h("small", null, krw && total ? `${Math.round((krw / total) * 100)}%` : "")),
     );
   const subRow = (text, e) =>
-    h("div.akb-el.is-sub", null, h("span"), h("span.akb-el-t", null, h("small", null, text)), e[E.usd] < 0 ? noPrice(e) : h("span.akb-el-m", null, h("b", null, won(e[E.krw]))));
+    h("div.akb-el.is-sub", null, h("span"), h("span.akb-el-t", null, h("small", null, text)), e[E.usd] < 0 ? noPrice(e) : h("span.akb-el-m", null, h("b", null, disp(e[E.krw]))));
   const sumOf = (list) => (list.every((e) => e[E.usd] < 0) ? null : list.reduce((n, e) => n + (e[E.usd] < 0 ? 0 : e[E.krw]), 0));
   where.append(elRow("chat", "답장 쓰기", `${shortModel(main[E.model])}, 입력 ${num(mv.inp)} → 출력 ${num(mv.out)} 토큰${tierNote(main)}`, main[E.usd] < 0 ? null : mv.krw, main));
   const arts = group.filter((e) => kindOf(e) === "art");
@@ -10108,7 +10169,7 @@ function renderReceipt(drawer, { main, swipes, peek, chatId }) {
       },
     },
     h("b", null, `답장 입력 ${num(mv.inp)} 토큰은 어디서 왔나`),
-    h("span", null, won(inputKrw), h("i", null, open ? "▴" : "▾")),
+    h("span", null, disp(inputKrw), h("i", null, open ? "▴" : "▾")),
   );
   inSec.append(head);
   if (isPerCall) inSec.append(h("p.akb-hint", null, `이 모델은 토큰 수와 무관하게 요청 1회당 ${usd(mv.price.perCall)} 고정 과금이에요.`));
@@ -10137,7 +10198,7 @@ function renderReceipt(drawer, { main, swipes, peek, chatId }) {
             h("s", { style: { left: `${offset + cw}%`, width: `${w - cw}%`, background: color } }),
             h("em", null, num(row.tokens)),
           ),
-          h("span.akb-src-w", null, won(row.krw), h("small", null, row.fresh <= 1 ? "전부 캐시" : row.cached <= 1 ? "전부 새로" : `${num(row.fresh)} 새로`)),
+          h("span.akb-src-w", null, disp(row.krw), h("small", null, row.fresh <= 1 ? "전부 캐시" : row.cached <= 1 ? "전부 새로" : `${num(row.fresh)} 새로`)),
         ),
       );
       offset += w;
@@ -10148,8 +10209,8 @@ function renderReceipt(drawer, { main, swipes, peek, chatId }) {
         h(
           "p.akb-tip",
           null,
-          `입력 돈 약 ${won(breakdown.krw)} 중 `,
-          h("b", null, `${won(top.krw)}이 ${SECTION[top.cat].label}`),
+          `입력 돈 약 ${disp(breakdown.krw)} 중 `,
+          h("b", null, `${disp(top.krw)}이 ${SECTION[top.cat].label}`),
           `이에요.${top.fresh > top.cached ? ` 그중 캐시가 안 된 ${num(top.fresh)} 토큰이 대부분이에요.` : ""}${breakdown.rows.some((r) => r.cat !== top.cat && r.fresh <= 1 && r.tokens > 0) ? " 앞부분은 캐시 덕분에 거의 공짜예요." : ""}`,
         ),
       );
@@ -10163,9 +10224,9 @@ function renderReceipt(drawer, { main, swipes, peek, chatId }) {
   const outBox = h("div.akb-out");
   if (mv.think > 0 && mv.think < mv.out) {
     const thinkKrw = (outKrw * mv.think) / mv.out;
-    outBox.append(h("div", null, h("p", null, h("i", { style: { background: "#7a5cc7" } }), "생각"), h("b", null, won(thinkKrw)), h("small", null, `${num(mv.think)} 토큰`)));
-    outBox.append(h("div", null, h("p", null, h("i", { style: { background: "#2944a8" } }), "본문"), h("b", null, won(outKrw - thinkKrw)), h("small", null, `${num(mv.out - mv.think)} 토큰`)));
-  } else outBox.append(h("div", null, h("p", null, h("i", { style: { background: "#2944a8" } }), "출력 (생각 포함)"), h("b", null, won(outKrw)), h("small", null, `${num(mv.out)} 토큰`)));
+    outBox.append(h("div", null, h("p", null, h("i", { style: { background: "#7a5cc7" } }), "생각"), h("b", null, disp(thinkKrw)), h("small", null, `${num(mv.think)} 토큰`)));
+    outBox.append(h("div", null, h("p", null, h("i", { style: { background: "#2944a8" } }), "본문"), h("b", null, disp(outKrw - thinkKrw)), h("small", null, `${num(mv.out - mv.think)} 토큰`)));
+  } else outBox.append(h("div", null, h("p", null, h("i", { style: { background: "#2944a8" } }), "출력 (생각 포함)"), h("b", null, disp(outKrw)), h("small", null, `${num(mv.out)} 토큰`)));
   outSec.append(outBox);
   nodes.push(outSec);
 
@@ -10179,14 +10240,14 @@ function renderReceipt(drawer, { main, swipes, peek, chatId }) {
       if (s[E.turn]) for (const e of state.log) if (e[E.turn] === s[E.turn] && e[E.kind] !== "chat") agentSum += e[E.usd] < 0 ? 0 : e[E.krw];
     }
     const sec = h("div.akb-rc-fold");
-    sec.append(h("button.akb-fold", { type: "button", "aria-expanded": String(!!rerollOpen), onClick: () => ((ui.rerollOpen = !rerollOpen), renderReceipt(drawer, { main, swipes, peek, chatId })) }, h("span", null, `이 자리 리롤 ${swipes.length}번, ${won(sum + agentSum)}`), h("i", null, rerollOpen ? "▴" : "▾")));
+    sec.append(h("button.akb-fold", { type: "button", "aria-expanded": String(!!rerollOpen), onClick: () => ((ui.rerollOpen = !rerollOpen), renderReceipt(drawer, { main, swipes, peek, chatId })) }, h("span", null, `이 자리 리롤 ${swipes.length}번, ${disp(sum + agentSum)}`), h("i", null, rerollOpen ? "▴" : "▾")));
     if (rerollOpen) {
       const line = h("div.akb-tline");
       swipes.forEach((s, i) => {
         const miss = s[E.inp] > 2000 && !s[E.cache];
-        line.append(h("div.akb-att" + (s === main ? ".is-now" : miss ? ".is-miss" : ""), null, h("span.akb-att-d", null, String(i + 1)), h("b", null, s[E.usd] < 0 ? "—" : won(s[E.krw])), h("small", null, `${timeText(s[E.t])}${s === main ? ", 지금" : ""}`), miss ? h("em", null, MISS_WORD) : null));
+        line.append(h("div.akb-att" + (s === main ? ".is-now" : miss ? ".is-miss" : ""), null, h("span.akb-att-d", null, String(i + 1)), h("b", null, s[E.usd] < 0 ? "—" : disp(s[E.krw])), h("small", null, `${timeText(s[E.t])}${s === main ? ", 지금" : ""}`), miss ? h("em", null, MISS_WORD) : null));
       });
-      sec.append(line, h("div.akb-rsum", null, h("span", null, "이 자리에서 쓴 돈"), h("b", null, agentSum ? `${won(sum)} + 에이전트 등 ${won(agentSum)} = ${won(sum + agentSum)}` : won(sum))));
+      sec.append(line, h("div.akb-rsum", null, h("span", null, "이 자리에서 쓴 돈"), h("b", null, agentSum ? `${disp(sum)} + 에이전트 등 ${disp(agentSum)} = ${disp(sum + agentSum)}` : disp(sum))));
     }
     nodes.push(sec);
   }
@@ -10223,10 +10284,10 @@ function renderReceipt(drawer, { main, swipes, peek, chatId }) {
         {
           type: "button",
           onClick: () => {
-            const lines = [`[API 가계부 영수증] ${chatName(chatId)} ${dateText(main[E.t])} ${timeText(main[E.t])}`, `이번 턴 ${won(total)}`];
-            lines.push(`- 답장 쓰기 ${shortModel(main[E.model])} 입력 ${num(mv.inp)}(캐시 ${num(mv.cache)}) → 출력 ${num(mv.out)}: ${won(mv.krw)}`);
-            for (const e of group) lines.push(`- ${e[E.label] || KIND[kindOf(e)].label} ${tokensText(e)}: ${e[E.usd] < 0 ? "단가 없음" : won(e[E.krw])}`);
-            if (breakdown) for (const r of breakdown.rows) lines.push(`  · ${SECTION[r.cat].label} ${num(r.tokens)} 토큰: ${won(r.krw)}`);
+            const lines = [`[API 가계부 영수증] ${chatName(chatId)} ${dateText(main[E.t])} ${timeText(main[E.t])}`, `이번 턴 ${disp(total)}`];
+            lines.push(`- 답장 쓰기 ${shortModel(main[E.model])} 입력 ${num(mv.inp)}(캐시 ${num(mv.cache)}) → 출력 ${num(mv.out)}: ${disp(mv.krw)}`);
+            for (const e of group) lines.push(`- ${e[E.label] || KIND[kindOf(e)].label} ${tokensText(e)}: ${e[E.usd] < 0 ? "단가 없음" : disp(e[E.krw])}`);
+            if (breakdown) for (const r of breakdown.rows) lines.push(`  · ${SECTION[r.cat].label} ${num(r.tokens)} 토큰: ${disp(r.krw)}`);
             navigator.clipboard?.writeText(lines.join("\n")).then(() => showToast("영수증을 복사했어요", "메모나 메신저에 붙여 넣을 수 있어요."));
           },
         },
@@ -10604,7 +10665,7 @@ function openCreditFix(account, credit) {
       null,
       h("h3", null, `${credit.name} 잔액 수정`),
       h("p.akb-help", null, "이 계정의 구글 클라우드 콘솔 → 결제 → 크레딧 화면에 보이는 남은 금액을 적어 주세요. 이 값부터 다시 계산해요."),
-      h("div.akb-bigin", null, input, h("em", null, account.currency === "USD" ? "$" : "원")),
+      h("div.akb-bigin", null, input, h("em", null, curSymbol(account.currency))),
       cmp,
       h("div.akb-acts", null, h("button.is-ghost", { type: "button", onClick: close }, "취소"), h("button.is-primary", { type: "button", onClick: save }, "이 금액으로 수정")),
     );
@@ -10632,7 +10693,7 @@ function creditSection(account) {
           h("button.akb-del", { type: "button", "aria-label": "크레딧 빼기", title: "크레딧 빼기", onClick: () => (removeCredit(account, credit.id), renderPanel(), syncMenubar()) }, icon("x", 13)),
         ),
         field("이름", null, textInput(credit.name, (v) => ((credit.name = v || credit.name), saveCfg(), renderPanel()))),
-        field("처음 받은 크레딧", null, numberInput(credit.start, (v) => ((credit.start = v), saveCfg(), renderPanel()), account.currency === "KRW" ? "원" : account.currency)),
+        field("처음 받은 크레딧", null, numberInput(credit.start, (v) => ((credit.start = v), saveCfg(), renderPanel()), curSymbol(account.currency))),
         field("만료일", null, textInput(credit.expiry, (v) => ((credit.expiry = v), saveCfg(), renderPanel()), { type: "date" })),
         monRow(account, credit, "모니터링 뷰어용 json을 넣으면 실제 비율로 나눠요"),
       ),
@@ -10857,7 +10918,7 @@ function gapNotice(account) {
       null,
       h("b", null, "구글이 센 토큰이 가계부보다 많아요."),
       h("br"),
-      `${when} 가계부에 안 잡힌 약 ${num(Math.round(tokens))}토큰${sum > 0 ? `(약 ${won(sum)})` : ""}이 있어요. 마리나라 화면을 닫아 둔 동안이나, 같은 키를 쓰는 다른 프로그램에서 쓴 것 같아요.`,
+      `${when} 가계부에 안 잡힌 약 ${num(Math.round(tokens))}토큰${sum > 0 ? `(약 ${disp(sum)})` : ""}이 있어요. 마리나라 화면을 닫아 둔 동안이나, 같은 키를 쓰는 다른 프로그램에서 쓴 것 같아요.`,
     ),
     h(
       "span.akb-gap-btns",
@@ -10912,7 +10973,7 @@ function showTip(anchor) {
     "div.akb-hover",
     { role: "tooltip" },
     h("div", null, h("b", null, label || "—"), account.type === "copilot" ? " 남은 요청" : " 남음"),
-    h("small", null, `${account.name}${monthSpent != null ? ` · 이번 달 ${won(monthSpent)} 씀` : ""}`),
+    h("small", null, `${account.name}${monthSpent != null ? ` · 이번 달 ${disp(monthSpent)} 씀` : ""}`),
   );
   document.body.append(tipNode);
   const r = anchor.getBoundingClientRect();
@@ -10961,7 +11022,7 @@ function syncMessageButtons() {
     const tip = !state.cfg?.setup
       ? "API 가계부 설정 · 영수증"
       : turn && !turn.unpriced && turn.krw > 0
-        ? `API 영수증 · ${won(turn.krw)}`
+        ? `API 영수증 · ${disp(turn.krw)}`
         : "이 답장의 API 영수증";
     const existing = row.querySelector(":scope > .akb-msg-btn");
     if (existing) {
