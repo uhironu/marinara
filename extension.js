@@ -756,7 +756,7 @@ function refresh() {
     !trackScreen.hold &&
     lastPanelClick.screen !== "other" &&
     Date.now() - lastPanelClick.at < 1500 &&
-    doc.querySelector('[data-component="RightPanelDesktopSlot"][aria-hidden="false"]')
+    doc.querySelector('[data-component="RightPanelDesktop"][aria-hidden="false"]')
   ) {
     lastPanelClick.at = 0;
     engine("closeRightPanel")?.();
@@ -1687,27 +1687,38 @@ async function engineSoon(name) {
 async function findEngineSoon(name) {
   let fn = null;
   const place = ENGINE_HOME[name];
+  // 마리나라 2.5.3부터 채팅 목록과 오른쪽 패널이 한 자리를 나눠 써서, 하나를 열면 다른 하나가 닫힌다.
+  // 잠깐 열었다 닫은 뒤에 원래 보던 쪽(열려 있던 패널 또는 채팅 목록)을 되돌려 놓는다.
+  const chatListOpen = () => {
+    const panel = doc.querySelector('[data-component="ChatSidebarPanel"]');
+    return !!panel && panel.getAttribute("aria-hidden") !== "true";
+  };
   if (place === "sidebar") {
     const setOpen = engine("setSidebarOpen");
     if (!setOpen) return null;
-    const panel = doc.querySelector('[data-component="ChatSidebarPanel"]');
-    const wasOpen = !!panel && panel.getAttribute("aria-hidden") !== "true";
+    const wasOpen = chatListOpen();
+    const prevPanel = openPanel();
     setOpen(true);
     for (let tries = 0; tries < 25 && !fn; tries += 1) {
       await wait(80);
       fn = engine(name);
     }
-    if (!wasOpen) setOpen(false);
+    if (prevPanel) engine("openRightPanel")?.(prevPanel);
+    else if (!wasOpen) setOpen(false);
   } else if (place) {
     const open = engine("openRightPanel");
     const close = engine("closeRightPanel");
     if (!open || !close) return null;
+    const wasOpen = chatListOpen();
+    const prevPanel = openPanel();
     open(place);
     for (let tries = 0; tries < 25 && !fn; tries += 1) {
       await wait(80);
       fn = engine(name);
     }
     close();
+    if (prevPanel) open(prevPanel);
+    else if (wasOpen) engine("setSidebarOpen")?.(true);
   }
   return fn;
 }

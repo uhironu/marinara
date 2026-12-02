@@ -384,7 +384,9 @@ color: var(--mf-ink-3);
 font-variant-numeric: tabular-nums;
 }
 @media (min-width: 1024px) {
-:root[data-mf="on"] [data-component="AppShell"] > [data-component="RightPanelDesktopSlot"][aria-hidden="false"] {
+/* 마리나라 2.5.2: 오른쪽 패널 자리(RightPanelDesktopSlot) / 2.5.3: 채팅 목록과 패널이 한 자리(SidebarSlot)를 나눠 쓴다 */
+:root[data-mf="on"] [data-component="AppShell"] > [data-component="RightPanelDesktopSlot"][aria-hidden="false"],
+:root[data-mf="on"] [data-component="AppShell"] > [data-component="SidebarSlot"][aria-hidden="false"]:has(> [data-component="SidebarSlotPanel"] > [data-component="RightPanelDesktop"][aria-hidden="false"]) {
 position: absolute !important;
 inset: 0;
 z-index: 30;
@@ -397,11 +399,24 @@ width: 100% !important;
 border: 0 !important;
 background: var(--mf-page) !important;
 }
-:root[data-mf="on"] [data-component="AppShell"]:has(> [data-component="RightPanelDesktopSlot"][aria-hidden="false"]) > [role="separator"][aria-orientation="vertical"] {
+/* 2.5.3: 안쪽 판(SidebarSlotPanel)이 사이드바 너비로 고정돼 있어서 화면 전체로 펼친다 */
+:root[data-mf="on"] [data-component="SidebarSlot"][aria-hidden="false"] > [data-component="SidebarSlotPanel"]:has(> [data-component="RightPanelDesktop"][aria-hidden="false"]) {
+left: 0 !important;
+right: 0 !important;
+width: 100% !important;
+border: 0 !important;
+box-shadow: none !important;
+background: var(--mf-page) !important;
+}
+:root[data-mf="on"] [data-component="SidebarSlot"] > [data-component="SidebarSlotPanel"] > [data-component="RightPanelDesktop"][aria-hidden="false"] {
+border: 0 !important;
+background: var(--mf-page) !important;
+}
+:root[data-mf="on"] [data-component="AppShell"]:has([data-component="RightPanelDesktop"][aria-hidden="false"]) > [role="separator"][aria-orientation="vertical"] {
 display: none !important;
 }
 }
-:root[data-mf="on"]:has([data-component="RightPanelDesktopSlot"][aria-hidden="false"], [data-component="RightPanelMobile"]) .mari-window-bubble:not([data-chat-widget-preview] *) {
+:root[data-mf="on"]:has([data-component="RightPanelDesktop"][aria-hidden="false"], [data-component="RightPanelMobile"]) .mari-window-bubble:not([data-chat-widget-preview] *) {
 visibility: hidden !important;
 }
 :root[data-mf="on"] [data-component="HomeBrowserHub"]:has(> .mf-home) {
@@ -1499,10 +1514,13 @@ box-shadow: none !important;
 backdrop-filter: none !important;
 }
 @media (min-width: 1024px) {
-:root[data-mf="on"] [data-component="ChatSidebarSlot"] [data-component="ChatSidebarPanel"] {
+:root[data-mf="on"] :is([data-component="ChatSidebarSlot"], [data-component="SidebarSlot"]) [data-component="ChatSidebarPanel"] {
 padding: 14px 0 14px 14px;
 }
-:root[data-mf="on"] [data-component="ChatSidebarSlot"] .mari-chat-sidebar {
+:root[data-mf="on"] [data-component="SidebarSlot"][data-sidebar-side="right"] [data-component="ChatSidebarPanel"] {
+padding: 14px 14px 14px 0;
+}
+:root[data-mf="on"] :is([data-component="ChatSidebarSlot"], [data-component="SidebarSlot"]) .mari-chat-sidebar {
 overflow: hidden;
 border: 1px solid var(--mf-line) !important;
 border-radius: 10px;
