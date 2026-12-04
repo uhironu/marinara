@@ -7130,6 +7130,7 @@ function unpackSiteCatalog(raw, origin) {
           createCacheRatio: row[6] != null && Number(row[6]) > 0 ? Number(row[6]) : null,
           groups: Array.isArray(row[7]) ? row[7] : [],
           expr: row[8] && typeof row[8] === "object" ? row[8] : null,
+          groupApplied: row[9] === 1,
         }
       : row,
   ).filter((x) => x.name);
@@ -7158,6 +7159,7 @@ function packSiteCatalog(catalog) {
       x.createCacheRatio != null ? round4(x.createCacheRatio) : null,
       Array.isArray(x.groups) ? x.groups.slice(0, 16) : [],
       x.expr || null,
+      x.groupApplied ? 1 : 0,
     ]),
   };
 }
@@ -7263,6 +7265,50 @@ function parseSitePricingPayload(json, origin) {
 }
 
 const siteLoading = new Map();
+// 브라우저는 LinkAPI의 /api/pricing를 직접 못 받는다(응답에 CORS 허용 헤더가 없음). 마리나라 서버는 이미 그 가격을 읽어 두고
+// 연결의 모델 목록(GET /api/connections/:id/models)에 단가(pricing: 100만 토큰당, 사이트 표시 통화)로 실어 주므로 그걸 가져온다.
+// 마리나라 설정의 「Prices, plan badges and balances」가 켜져 있어야 가격이 들어 있다. 그룹을 모르면 beforeGroupDiscount(그룹 배율 전 가격)이다.
+async function loadSitePricingViaMarinara(origin, account) {
+  const list = (await connections().catch(() => null)) || [];
+  const mine = list
+    .filter((conn) => {
+      if (account && accountForConnection(conn) === account.id) return true;
+      const host = hostOf(conn.baseUrl || "");
+      return !!host && canonicalSiteOrigin(conn.baseUrl) === origin;
+    })
+    .slice(0, 3);
+  const rows = new Map();
+  let currency = "";
+  const previous = cache.sitePricing.get(origin) || (state.cfg?.siteCatalogs?.[origin] ? unpackSiteCatalog(state.cfg.siteCatalogs[origin], origin) : null);
+  const oldGroups = new Map((previous?.models || []).map((item) => [normModel(item.name), item.groups || []]));
+  for (const conn of mine) {
+    let answer;
+    try {
+      answer = await api(`/api/connections/${encodeURIComponent(conn.id)}/models`);
+    } catch {
+      continue;
+    }
+    for (const model of Array.isArray(answer?.models) ? answer.models : []) {
+      const p = model?.pricing;
+      const id = String(model?.id || "").trim();
+      if (!id || !p || (p.prompt === undefined && p.perCall === undefined) || rows.has(id)) continue;
+      currency ||= String(p.currency || "USD").toUpperCase();
+      const perCall = p.prompt === undefined && p.perCall !== undefined;
+      const expr = perCall
+        ? { fixed: Number(p.perCall) || 0, tiers: [] }
+        : { fixed: null, tiers: [{ p: Number(p.prompt) || 0, c: Number(p.completion) || 0, cr: p.cacheRead != null ? Number(p.cacheRead) : null, cc: p.cacheWrite != null ? Number(p.cacheWrite) : null, upTo: null }] };
+      rows.set(id, { name: id, quotaType: perCall ? 1 : 0, modelRatio: 0, completionRatio: 1, modelPrice: perCall ? expr.fixed : 0, cacheRatio: null, createCacheRatio: null, groups: oldGroups.get(normModel(id)) || [], expr, groupApplied: !p.beforeGroupDiscount });
+    }
+  }
+  if (!rows.size) return null;
+  const catalog = unpackSiteCatalog({ at: Date.now(), ver: SITE_CATALOG_VER, display: { type: currency || "USD", rate: 1 }, groupRatio: previous?.groupRatio || {}, models: [...rows.values()] }, origin);
+  catalog.via = "marinara";
+  cache.sitePricing.set(origin, catalog);
+  state.cfg.siteCatalogs = { ...(state.cfg.siteCatalogs || {}), [origin]: packSiteCatalog(catalog) };
+  markDirty("cfg");
+  return catalog;
+}
+
 // 사이트가 금액을 어느 통화로 보여 주는지(/api/status의 quota_display_type, usd_exchange_rate). LinkAPI는 CNY, 환율 1 → 크레딧 1 = ¥1.
 async function loadSiteDisplay(catalog, base) {
   try {
@@ -7314,6 +7360,13 @@ async function loadSitePricing(origin, account = null, force = false) {
         lastErr = /Failed to fetch|NetworkError|Load failed/i.test(msg) ? "브라우저 CORS 제한 (아래 JSON 붙여넣기를 써 주세요)" : msg;
       }
     }
+    // 브라우저가 직접 못 받으면(CORS) 마리나라 서버가 읽어 둔 가격을 쓴다.
+    try {
+      const via = await loadSitePricingViaMarinara(origin, account);
+      if (via) return via;
+    } catch {
+      /* 아래 오류 안내로 */
+    }
     const fallback = getSiteCatalog(origin) || { origin, at: 0, models: [], byNorm: new Map(), groupRatio: origin === LINKAPI_ORIGIN ? { ...LINKAPI_DEFAULT_GROUPS } : { default: 1 } };
     fallback.error = lastErr || "가격표를 받지 못했어요";
     cache.sitePricing.set(origin, fallback);
@@ -7328,6 +7381,7 @@ async function loadSitePricing(origin, account = null, force = false) {
 }
 
 function siteGroupMultiplier(account, item, catalog) {
+  if (item?.groupApplied) return 1; // 마리나라가 준 단가는 이미 그룹 배율이 곱해진 값
   const ratios = catalog?.groupRatio || (siteOriginFor(account) === LINKAPI_ORIGIN ? LINKAPI_DEFAULT_GROUPS : {});
   const picked = account?.siteGroup || "auto";
   const groups = Array.isArray(item?.groups) ? item.groups : [];
@@ -7735,10 +7789,21 @@ function migrateLinkapiYuan(accounts) {
 }
 
 // 단가표를 새 과금식(billing_expr) 기준으로 받아 온 뒤 처음 한 번, 사이트 계좌의 지난 기록을 새 단가로 다시 계산하고 알려 준다.
+let staleNoticeShown = false;
 function migrateSiteExprPricing(accounts) {
   if (state.cfg.siteExprAt) return;
   const ready = accounts.filter((account) => getSiteCatalog(siteOriginFor(account))?.ver === SITE_CATALOG_VER);
-  if (!ready.length) return;
+  if (!ready.length) {
+    // 새 가격표를 못 받았다(브라우저 CORS + 마리나라 가격 읽기 꺼짐 등). 한 번만 방법을 알려 준다.
+    if (accounts.length && !staleNoticeShown) {
+      staleNoticeShown = true;
+      showToast(
+        "LinkAPI 새 가격표를 자동으로 못 받았어요",
+        "설정 → 단가 → 「JSON 불러오기」에 https://linkapi.ai/api/pricing 의 전체 내용을 붙여 넣으면 지난 기록까지 바로잡아요. (마리나라 연결 설정의 「Prices, plan badges and balances」를 켜면 자동으로 받아져요.)",
+      );
+    }
+    return;
+  }
   for (const account of ready) {
     refreshAutoPrices(account);
     repriceAccount(account.id, true);
@@ -9669,6 +9734,7 @@ function openPricingJsonSheet(account) {
         const catalog = parseSitePricingPayload(JSON.parse(area.value.trim()), origin);
         account.priceSource = "site";
         const count = importAllSiteModels(account, { repriceAll: true });
+        state.cfg.siteExprAt ||= Date.now(); // 붙여 넣은 새 가격표로 이미 다시 계산했다
         saveCfg();
         close();
         renderPanel();
@@ -9806,7 +9872,8 @@ function priceSection(account) {
                 if (loaded) {
                   refreshAutoPrices(account);
                   repriceMissing(account.id);
-                  showToast(`${siteName} 가격표를 새로 받았어요`, `${loaded.models.length}개 모델 단가가 준비됐어요.`);
+                  showToast(`${siteName} 가격표를 새로 받았어요`, `${loaded.models.length}개 모델 단가가 준비됐어요.${loaded.via === "marinara" ? " (마리나라 서버가 읽어 둔 가격)" : ""}`);
+                  migrateSiteExprPricing([account]); // 새 과금식으로 처음 받았다면 지난 기록도 한 번 다시 계산
                 }
                 renderPanel();
               },
@@ -9814,6 +9881,21 @@ function priceSection(account) {
             "지금 다시 받기",
           ),
           h("button.akb-linkbtn", { type: "button", onClick: () => openPricingJsonSheet(account) }, "JSON 불러오기"),
+          h(
+            "button.akb-linkbtn",
+            {
+              type: "button",
+              title: "지금 단가로 이 계좌의 지난 기록 금액을 모두 다시 계산해요",
+              onClick: () => {
+                refreshAutoPrices(account);
+                const changed = repriceAccount(account.id, true);
+                saveCfg();
+                showToast("지난 기록을 다시 계산했어요", changed ? `${changed}건의 금액이 바뀌었어요.` : "바뀐 금액이 없어요.");
+                renderPanel();
+              },
+            },
+            "지난 기록 다시 계산",
+          ),
         ),
       ),
       field("내 키의 그룹 배율", "LinkAPI 토큰에 지정된 그룹을 고르면 배율이 자동 곱해져요", h("span.akb-inp.is-left", null, groupSelect)),
