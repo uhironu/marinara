@@ -7129,6 +7129,7 @@ function unpackSiteCatalog(raw, origin) {
           cacheRatio: row[5] != null && Number(row[5]) > 0 ? Number(row[5]) : null,
           createCacheRatio: row[6] != null && Number(row[6]) > 0 ? Number(row[6]) : null,
           groups: Array.isArray(row[7]) ? row[7] : [],
+          expr: row[8] && typeof row[8] === "object" ? row[8] : null,
         }
       : row,
   ).filter((x) => x.name);
@@ -7138,12 +7139,14 @@ function unpackSiteCatalog(raw, origin) {
     if (k && !byNorm.has(k)) byNorm.set(k, item);
   }
   const groupRatio = { ...(origin === LINKAPI_ORIGIN ? LINKAPI_DEFAULT_GROUPS : { default: 1 }), ...(raw.groupRatio || {}) };
-  return { origin, at: Number(raw.at) || 0, models, byNorm, groupRatio, error: raw.error || null };
+  return { origin, at: Number(raw.at) || 0, ver: Number(raw.ver) || 1, display: raw.display || null, models, byNorm, groupRatio, error: raw.error || null };
 }
 
 function packSiteCatalog(catalog) {
   return {
     at: catalog.at || Date.now(),
+    ver: SITE_CATALOG_VER,
+    display: catalog.display || null,
     groupRatio: catalog.groupRatio || {},
     models: (catalog.models || []).map((x) => [
       x.name,
@@ -7153,10 +7156,14 @@ function packSiteCatalog(catalog) {
       round4(x.modelPrice),
       x.cacheRatio != null ? round4(x.cacheRatio) : null,
       x.createCacheRatio != null ? round4(x.createCacheRatio) : null,
-      Array.isArray(x.groups) ? x.groups.slice(0, 6) : [],
+      Array.isArray(x.groups) ? x.groups.slice(0, 16) : [],
+      x.expr || null,
     ]),
   };
 }
+
+// 가격표 저장 형식 버전: 2 = billing_expr·표시 통화 포함. 이전 버전으로 저장된 가격표는 다시 받는다.
+const SITE_CATALOG_VER = 2;
 
 function getSiteCatalog(origin) {
   if (!origin) return null;
@@ -7171,6 +7178,29 @@ function getSiteCatalog(origin) {
     }
   }
   return hit || null;
+}
+
+// New API 신형 과금식(billing_mode "tiered_expr")의 billing_expr을 읽는다. 옛 model_ratio는 이 모델들에서 자리표시용 큰 숫자(예: 37.5)라
+// 그걸로 계산하면 실제보다 수십 배 부풀려진다. 계수는 모두 「100만 토큰당 크레딧」이고 그룹 배율은 그 위에 곱해진다.
+//   tier("base", p * 4 + c * 20 + cr * 0.2 + cc * 5 + cc1h * 8)    p 입력 · c 출력 · cr 캐시 읽기 · cc 캐시 쓰기
+//   tier("request", fixed(0.2))                                      요청 1회당 고정 크레딧
+//   len <= 272000 ? tier("standard", …) : tier("long_context", …)    입력 길이에 따라 구간이 갈림
+function parseBillingExpr(text) {
+  const source = String(text || "").trim();
+  if (!source) return null;
+  const tierOf = (body) => {
+    const fixed = /fixed\(\s*(-?[\d.]+)\s*\)/.exec(body);
+    if (fixed) return { fixed: Number(fixed[1]) };
+    const terms = {};
+    for (const match of body.matchAll(/\b([a-z][a-z0-9_]*)\s*\*\s*(-?[\d.]+)/gi)) terms[match[1].toLowerCase()] = Number(match[2]);
+    if (!Number.isFinite(terms.p) && !Number.isFinite(terms.c)) return null;
+    return { p: terms.p ?? 0, c: terms.c ?? 0, cr: Number.isFinite(terms.cr) ? terms.cr : null, cc: Number.isFinite(terms.cc) ? terms.cc : null };
+  };
+  const tiers = [...source.matchAll(/tier\(\s*"[^"]*"\s*,\s*((?:[^()]|\([^()]*\))*)\)/g)].map((match) => tierOf(match[1]));
+  if (!tiers.length || tiers.some((tier) => !tier)) return null;
+  if (tiers[0].fixed !== undefined) return Number.isFinite(tiers[0].fixed) ? { fixed: tiers[0].fixed, tiers: [] } : null;
+  const split = /len\s*<=?\s*(\d+)\s*\?/.exec(source);
+  return { fixed: null, tiers: tiers.slice(0, 2).map((tier, i) => ({ ...tier, upTo: i === 0 && tiers.length > 1 && split ? Number(split[1]) : null })) };
 }
 
 function parseSitePricingPayload(json, origin) {
@@ -7206,7 +7236,8 @@ function parseSitePricingPayload(json, origin) {
       const cacheRatio = rawCache != null && Number.isFinite(Number(rawCache)) && Number(rawCache) > 0 ? Number(rawCache) : null;
       const createCacheRatio = rawCw != null && Number.isFinite(Number(rawCw)) && Number(rawCw) > 0 ? Number(rawCw) : null;
       const groups = Array.isArray(item.enable_groups) ? item.enable_groups.map(String) : [];
-      models.push({ name, quotaType, modelRatio, completionRatio, modelPrice, cacheRatio, createCacheRatio, groups });
+      const expr = item.billing_mode === "tiered_expr" || item.billing_expr ? parseBillingExpr(item.billing_expr) : null;
+      models.push({ name, quotaType, modelRatio, completionRatio, modelPrice, cacheRatio, createCacheRatio, groups, expr });
     }
   } else {
     // 구형 One API 객체 형식 (model_ratio / completion_ratio 맵)
@@ -7224,7 +7255,7 @@ function parseSitePricingPayload(json, origin) {
     }
   }
   if (!models.length) throw new Error("가격표에 모델이 하나도 없어요");
-  const catalog = unpackSiteCatalog({ at: Date.now(), groupRatio, models }, origin);
+  const catalog = unpackSiteCatalog({ at: Date.now(), ver: SITE_CATALOG_VER, groupRatio, models }, origin);
   cache.sitePricing.set(origin, catalog);
   state.cfg.siteCatalogs = { ...(state.cfg.siteCatalogs || {}), [origin]: packSiteCatalog(catalog) };
   markDirty("cfg");
@@ -7232,10 +7263,27 @@ function parseSitePricingPayload(json, origin) {
 }
 
 const siteLoading = new Map();
+// 사이트가 금액을 어느 통화로 보여 주는지(/api/status의 quota_display_type, usd_exchange_rate). LinkAPI는 CNY, 환율 1 → 크레딧 1 = ¥1.
+async function loadSiteDisplay(catalog, base) {
+  try {
+    const response = await ownFetch(`${base}/api/status`);
+    if (!response.ok) return;
+    const data = (await response.json())?.data;
+    const type = String(data?.quota_display_type || "").toUpperCase();
+    if (!type) return;
+    const rate = Number(data?.usd_exchange_rate);
+    catalog.display = { type, rate: Number.isFinite(rate) && rate > 0 ? rate : 1 };
+    state.cfg.siteCatalogs = { ...(state.cfg.siteCatalogs || {}), [catalog.origin]: packSiteCatalog(catalog) };
+    markDirty("cfg");
+  } catch {
+    /* 모르면 예전 판단(LinkAPI = 위안)을 쓴다 */
+  }
+}
+
 async function loadSitePricing(origin, account = null, force = false) {
   if (!origin) return null;
   const existing = getSiteCatalog(origin);
-  if (!force && existing?.models?.length && Date.now() - (existing.at || 0) < 12 * 3600000) return existing;
+  if (!force && existing?.models?.length && existing.ver === SITE_CATALOG_VER && Date.now() - (existing.at || 0) < 12 * 3600000) return existing;
   if (siteLoading.has(origin)) return siteLoading.get(origin);
   const task = (async () => {
     const urls = [];
@@ -7258,7 +7306,9 @@ async function loadSitePricing(origin, account = null, force = false) {
           continue;
         }
         const json = await response.json();
-        return parseSitePricingPayload(json, origin);
+        const parsed = parseSitePricingPayload(json, origin);
+        await loadSiteDisplay(parsed, url.replace(/\/api\/pricing.*$/, ""));
+        return parsed;
       } catch (error) {
         const msg = String(error?.message || error);
         lastErr = /Failed to fetch|NetworkError|Load failed/i.test(msg) ? "브라우저 CORS 제한 (아래 JSON 붙여넣기를 써 주세요)" : msg;
@@ -7280,8 +7330,9 @@ async function loadSitePricing(origin, account = null, force = false) {
 function siteGroupMultiplier(account, item, catalog) {
   const ratios = catalog?.groupRatio || (siteOriginFor(account) === LINKAPI_ORIGIN ? LINKAPI_DEFAULT_GROUPS : {});
   const picked = account?.siteGroup || "auto";
-  if (picked !== "auto" && Number.isFinite(Number(ratios[picked]))) return Number(ratios[picked]);
   const groups = Array.isArray(item?.groups) ? item.groups : [];
+  // 고른 그룹이 이 모델을 못 쓰는 그룹이면(예: 클로드 그룹을 골랐는데 제미나이 모델) 그 모델은 자기 그룹 기준으로 계산한다.
+  if (picked !== "auto" && Number.isFinite(Number(ratios[picked])) && (!groups.length || groups.includes(picked))) return Number(ratios[picked]);
   for (const preferred of ["default", "all", "once"]) {
     if (groups.includes(preferred) && Number.isFinite(Number(ratios[preferred]))) return Number(ratios[preferred]);
   }
@@ -7293,7 +7344,9 @@ function siteGroupMultiplier(account, item, catalog) {
 // 따로 고르지 않았으면 「$1 = ¥1」로 본다. 다른 사이트는 예전처럼 「$ 그대로」.
 function siteRateModeOf(account) {
   if (account?.siteRateMode) return account.siteRateMode;
-  return siteOriginFor(account) === LINKAPI_ORIGIN ? "cny" : "usd";
+  const origin = siteOriginFor(account);
+  if (getSiteCatalog(origin)?.display?.type === "CNY") return "cny";
+  return origin === LINKAPI_ORIGIN ? "cny" : "usd";
 }
 
 // 사이트가 알려 주는 잔액(크레딧 숫자)을 진짜 돈 단위로 바꾼다. 「$1 = ¥1」이면 그 숫자가 곧 위안이다.
@@ -7312,7 +7365,9 @@ function siteRateMultiplier(account) {
   if (siteRateModeOf(account) === "cny") {
     const usdRate = Number(state.cfg?.fx?.usd) || 1410;
     const cnyRate = Number(state.cfg?.fx?.cny) || 194;
-    return cnyRate / usdRate;
+    // 사이트가 알려 주는 「크레딧 1당 ¥」(LinkAPI는 1)을 곱한다.
+    const perCredit = Number(getSiteCatalog(siteOriginFor(account))?.display?.rate) || 1;
+    return (cnyRate * perCredit) / usdRate;
   }
   if (siteRateModeOf(account) === "custom") return Math.max(0.0001, Number(account.siteRateMult) || 1);
   return 1;
@@ -7320,6 +7375,18 @@ function siteRateMultiplier(account) {
 
 function siteItemToPrice(account, item, catalog) {
   const factor = siteGroupMultiplier(account, item, catalog) * siteRateMultiplier(account);
+  if (item.expr) {
+    const r6 = (v) => Math.round((Number(v) || 0) * 1e6) / 1e6;
+    if (item.expr.fixed !== null && item.expr.fixed !== undefined) return { in: 0, cache: 0, cw: 0, out: 0, perCall: r6(item.expr.fixed * factor), quotaType: 1, long: null };
+    const toPrice = (tier) => ({
+      in: r6(tier.p * factor),
+      out: r6(tier.c * factor),
+      cache: r6((tier.cr ?? tier.p) * factor),
+      cw: r6((tier.cc ?? tier.p) * factor), // 식에 캐시 쓰기 요금이 없으면 일반 입력으로 센다
+    });
+    const [first, second] = item.expr.tiers;
+    return { ...toPrice(first), perCall: 0, quotaType: 0, long: second && first.upTo ? { over: first.upTo, ...toPrice(second) } : null };
+  }
   if (item.quotaType === 1) {
     return { in: 0, cache: 0, cw: 0, out: 0, perCall: round4(item.modelPrice * factor), quotaType: 1 };
   }
@@ -7420,6 +7487,9 @@ function priceFor(account, model, t) {
     out: (Number(row.out) || 0) * mult,
     cw: (Number(row.cw) || 0) * mult,
     perCall: (Number(row.perCall) || 0) * mult,
+    long: row.long
+      ? { over: Number(row.long.over) || 0, in: (Number(row.long.in) || 0) * mult, cache: (Number(row.long.cache) || 0) * mult, out: (Number(row.long.out) || 0) * mult, cw: (Number(row.long.cw) || 0) * mult }
+      : null,
     label: row.label,
     region: row.region,
     auto: !!row.auto,
@@ -7618,7 +7688,7 @@ function refreshAutoPrices(targetAccount = null) {
         const hit = catalog.byNorm.get(normModel(row.match?.[0] || row.label));
         if (hit) {
           const next = siteItemToPrice(account, hit, catalog);
-          if (["in", "cache", "out", "cw", "perCall"].some((k) => (row[k] || 0) !== (next[k] || 0)) || row.fromSite !== origin || row.label !== hit.name) {
+          if (["in", "cache", "out", "cw", "perCall"].some((k) => (row[k] || 0) !== (next[k] || 0)) || JSON.stringify(row.long || null) !== JSON.stringify(next.long || null) || row.fromSite !== origin || row.label !== hit.name) {
             Object.assign(row, next, { label: hit.name, fromSite: origin, src: hit.name, at: Date.now() });
             changed = true;
           }
@@ -7645,7 +7715,12 @@ function refreshAutoPrices(targetAccount = null) {
 function migrateLinkapiYuan(accounts) {
   const fixed = [];
   for (const account of accounts) {
-    if (account.siteRateMode || siteOriginFor(account) !== LINKAPI_ORIGIN) continue;
+    const origin = siteOriginFor(account);
+    const yuanSite = origin === LINKAPI_ORIGIN || getSiteCatalog(origin)?.display?.type === "CNY";
+    if (!yuanSite) continue;
+    // 선택한 적 없는 계좌, 또는 「$ 그대로」를 골라 둔 계좌(위안으로 과금하는 사이트에서는 금액이 약 7배로 부풀려진다)를 한 번만 바로잡는다.
+    if (account.siteRateMode && !(account.siteRateMode === "usd" && !account.siteRateFixed)) continue;
+    account.siteRateFixed = true;
     account.siteRateMode = "cny";
     if (account.mode === "manual" && account.currency === "USD") account.currency = "CNY"; // 적어 둔 잔액 숫자는 그대로 위안으로
     fixed.push(account);
@@ -7659,6 +7734,20 @@ function migrateLinkapiYuan(accounts) {
   showToast("LinkAPI를 위안(¥) 기준으로 맞췄어요", `${fixed.map((a) => a.name).join(", ")}: 환산 「$1 = ¥1」, 지난 기록도 다시 계산했어요. 설정에서 바꿀 수 있어요.`);
 }
 
+// 단가표를 새 과금식(billing_expr) 기준으로 받아 온 뒤 처음 한 번, 사이트 계좌의 지난 기록을 새 단가로 다시 계산하고 알려 준다.
+function migrateSiteExprPricing(accounts) {
+  if (state.cfg.siteExprAt) return;
+  const ready = accounts.filter((account) => getSiteCatalog(siteOriginFor(account))?.ver === SITE_CATALOG_VER);
+  if (!ready.length) return;
+  for (const account of ready) {
+    refreshAutoPrices(account);
+    repriceAccount(account.id, true);
+  }
+  state.cfg.siteExprAt = Date.now();
+  saveCfg();
+  showToast("사이트 단가를 새 과금식으로 다시 계산했어요", "LinkAPI의 실제 과금식(입력·출력 단가와 그룹 배율)으로 지난 기록 금액도 바로잡았어요.");
+}
+
 async function autoPriceAll(force = false) {
   if (!state.cfg?.setup) return;
   if (force) autoTried.clear();
@@ -7668,6 +7757,7 @@ async function autoPriceAll(force = false) {
   const fresh = await loadOpenRouterModels(force);
   migrateLinkapiYuan(siteAccounts);
   if (fresh || origins.length) refreshAutoPrices();
+  migrateSiteExprPricing(siteAccounts);
   for (const account of siteAccounts) repriceMissing(account.id);
   const seen = new Set();
   for (const entry of state.log) {
@@ -7751,7 +7841,9 @@ function costOf({ account, model, inp, cache: cached, cw, out, t, mult = 1 }) {
   if (!price) return null;
   if (price.perCall > 0) return price.perCall * mult;
   const fresh = Math.max(0, inp - cached - cw);
-  return ((fresh * price.in + cached * price.cache + cw * price.cw + out * price.out) / 1e6) * mult;
+  // 입력이 길면 더 비싼 구간(예: 27만 토큰 초과)으로 계산하는 모델
+  const p = price.long && inp > price.long.over ? price.long : price;
+  return ((fresh * p.in + cached * p.cache + cw * p.cw + out * p.out) / 1e6) * mult;
 }
 
 function savedKrw(entry) {
