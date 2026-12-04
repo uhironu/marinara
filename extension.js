@@ -119,6 +119,32 @@ const bodyHub = (() => {
   return { subscribe };
 })();
 
+// ── 느려짐 진단 (기본은 꺼짐) ──
+// 개발자 도구(F12) 콘솔에서 localStorage.setItem("mf-perf", "1") 를 입력하고 새로고침하면, 화면이 0.1초 넘게 멈춘 순간마다
+// 크롬이 알려 주는 원인 스크립트(주소·함수·걸린 시간)를 콘솔에 「[MF perf]」로 남기고 window.__mfPerf 에도 모아 둔다.
+// 원인이 마리나라 자체인지 이 확장인지 구분하는 데 쓴다. 끄려면 localStorage.removeItem("mf-perf").
+try {
+  if (localStorage.getItem("mf-perf") === "1" && typeof PerformanceObserver === "function" && PerformanceObserver.supportedEntryTypes?.includes("long-animation-frame")) {
+    window.__mfPerf = [];
+    const perfObserver = new PerformanceObserver((list) => {
+      for (const entry of list.getEntries()) {
+        if (entry.duration < 100) continue;
+        const scripts = (entry.scripts || [])
+          .map((item) => `${item.sourceURL || item.invoker || "?"}${item.sourceFunctionName ? ` ${item.sourceFunctionName}()` : ""} ${Math.round(item.duration)}ms`)
+          .slice(0, 5);
+        const record = { at: new Date().toLocaleTimeString("ko-KR"), ms: Math.round(entry.duration), layoutMs: Math.round(entry.forcedStyleAndLayoutDuration || 0), scripts };
+        window.__mfPerf.push(record);
+        if (window.__mfPerf.length > 60) window.__mfPerf.shift();
+        console.warn("[MF perf]", `${record.ms}ms (강제 계산 ${record.layoutMs}ms)`, scripts);
+      }
+    });
+    perfObserver.observe({ type: "long-animation-frame", buffered: true });
+    cleanups.push(() => perfObserver.disconnect());
+  }
+} catch {
+  /* 진단은 못 켜도 그만 */
+}
+
 /** Small element builder: h("div", { class: "x", onClick }, child, "text"). */
 function h(tag, props, ...children) {
   const el = doc.createElement(tag);
@@ -246,6 +272,8 @@ const readOpenChatId = () => doc.querySelector("textarea[data-chat-id]")?.datase
 /** Opens a chat through Marinara's own chat list, the way a person would. */
 async function openChatById(id) {
   closeSlips();
+  // 이미 그 대화방이 열려 있어도(패널 뒤에 있어도) 보이게 패널부터 닫는다.
+  if (panelOverlayOpen()) engine("closeRightPanel")?.();
   if (readOpenChatId() === id) return;
   const chat = chats.find((item) => item.id === id);
   const row = () => doc.querySelector(`[data-component="ChatSidebarPanel"] [role="button"][data-chat-id="${CSS.escape(id)}"], [data-tour="sidebar"] [role="button"][data-chat-id="${CSS.escape(id)}"]`);
@@ -292,6 +320,25 @@ async function loadChats() {
     chats = Array.isArray(rows) ? rows : [];
   } catch (error) {
     marinara.log.warn("MARINARA FRAME: could not read chats", error);
+  }
+}
+
+// 최근 메시지 몇 개와 전체 쪽 수만 받는다. (?limit=N은 최근 N개, 각 메시지의 rowid가 전체 번호) 긴 대화방은 전체 목록이 수 MB라서
+// 대화방을 열 때마다 받으면 화면이 멈칫한다. rowid가 없으면 message-count로 센다.
+async function loadRecentMessages(id, limit = 12) {
+  try {
+    const base = `/api/chats/${encodeURIComponent(id)}`;
+    const response = await marinara.fetch(`${base}/messages?limit=${limit}`);
+    const rows = response.ok ? await response.json() : [];
+    const list = Array.isArray(rows) ? rows : Array.isArray(rows?.messages) ? rows.messages : [];
+    let count = Number(list[list.length - 1]?.rowid);
+    if (!Number.isFinite(count) || count < list.length) {
+      const counted = await marinara.fetch(`${base}/message-count`);
+      count = counted.ok ? Number((await counted.json())?.count) : NaN;
+    }
+    return { messages: list, count: Number.isFinite(count) ? count : list.length };
+  } catch {
+    return { messages: [], count: 0 };
   }
 }
 
@@ -510,6 +557,7 @@ const tasks = h("div", { class: "mf-taskbar__tasks" });
 const taskbar = h("footer", { class: "mf-taskbar" }, startButton, h("span", { class: "mf-taskbar__sep", "aria-hidden": "true" }), tasks, taskClock);
 ui.append(taskbar);
 
+let tasksKey = "";
 function renderTasks() {
   const open = readOpenChatId();
   const list = recentChats().slice(0, 4);
@@ -517,6 +565,10 @@ function renderTasks() {
     const current = chats.find((chat) => chat.id === open);
     if (current) list.unshift(current);
   }
+  // 아래 작업 막대는 대화 목록·열린 대화방이 그대로면 다시 만들지 않는다.
+  const key = `${open}|${list.map((chat) => `${chat.id}:${chatName(chat)}`).join("|")}`;
+  if (key === tasksKey) return;
+  tasksKey = key;
   tasks.replaceChildren(
     ...list.map((chat) =>
       h("button", { type: "button", class: "mf-task", title: chatName(chat), "aria-current": chat.id === open ? "true" : "false", onClick: () => void openChatById(chat.id), text: chatName(chat) }),
@@ -662,9 +714,9 @@ let pageChatId = null;
 /** The newest chat that has something written in it (empty new chats are skipped). */
 async function latestStory() {
   for (const chat of recentChats().slice(0, 4)) {
-    const messages = await loadMessages(chat.id);
+    const { messages, count } = await loadRecentMessages(chat.id, 12);
     const story = [...messages].reverse().find((message) => message.role === "assistant" && String(message.content ?? "").trim());
-    if (story) return { chat, messages, story };
+    if (story) return { chat, messages, count, story };
   }
   return null;
 }
@@ -680,10 +732,10 @@ async function renderPage() {
     pageMore.hidden = true;
     return;
   }
-  const { chat, messages, story } = found;
+  const { chat, count, story } = found;
   pageMore.hidden = false;
   pageMore.onclick = () => void openChatById(chat.id);
-  pageMeta.textContent = [chatName(chat), `쪽 ${messages.length}`].join(" · ");
+  pageMeta.textContent = [chatName(chat), `쪽 ${count}`].join(" · ");
   pageBox.replaceChildren(...printParagraphs(story.content));
 }
 
@@ -715,8 +767,8 @@ function mountChatHead() {
   headChatId = id;
   headName.textContent = chatName(chats.find((chat) => chat.id === id));
   headMeta.textContent = "";
-  void loadMessages(id).then((messages) => {
-    if (headChatId === id && messages.length) headMeta.textContent = `쪽 ${messages.length}`;
+  void loadRecentMessages(id, 1).then(({ count }) => {
+    if (headChatId === id && count) headMeta.textContent = `쪽 ${count}`;
   });
 }
 
@@ -746,6 +798,26 @@ function activeTab(screen) {
   return null;
 }
 
+// 마리나라의 「오른쪽 패널이 전체 화면으로 떠 있음」 (2.5.2: 오른쪽 자리, 2.5.3: 열려 있는 사이드바 자리 안의 패널)
+const PANEL_OPEN_SELECTOR =
+  '[data-component="RightPanelDesktopSlot"][aria-hidden="false"], [data-component="SidebarSlot"][aria-hidden="false"] [data-component="RightPanelDesktop"][aria-hidden="false"]';
+const panelOverlayOpen = () => !!doc.querySelector(PANEL_OPEN_SELECTOR);
+const DETAIL_SELECTOR = '[data-component="DetailEditor"], [data-component="MobileDetailSheet"]';
+let centerSeen = null; // { chat, detail }: 지난번에 본 가운데 화면 상태 (처음 한 번은 기준만 잡는다)
+
+// 패널이 전체 화면으로 떠 있는 동안 가운데 화면에 새 대화방이 열리거나 편집창이 새로 열리면, 그게 패널 뒤에 가려지지 않게 패널을 닫는다.
+// 패널을 나중에 여는 경우(대화방·편집창이 그대로)는 건드리지 않는다.
+function closePanelForCenter() {
+  const chat = readOpenChatId();
+  const detail = !!doc.querySelector(DETAIL_SELECTOR);
+  const prev = centerSeen;
+  centerSeen = { chat, detail };
+  if (!prev || trackScreen.hold) return;
+  const chatChanged = !!chat && chat !== prev.chat;
+  const detailOpened = detail && !prev.detail;
+  if ((chatChanged || detailOpened) && panelOverlayOpen()) engine("closeRightPanel")?.();
+}
+
 let lastPanelClick = { at: 0, screen: null };
 let refreshQueued = false;
 function refresh() {
@@ -756,11 +828,12 @@ function refresh() {
     !trackScreen.hold &&
     lastPanelClick.screen !== "other" &&
     Date.now() - lastPanelClick.at < 1500 &&
-    doc.querySelector('[data-component="RightPanelDesktopSlot"][aria-hidden="false"], [data-component="SidebarSlot"][aria-hidden="false"] [data-component="RightPanelDesktop"][aria-hidden="false"]')
+    panelOverlayOpen()
   ) {
     lastPanelClick.at = 0;
     engine("closeRightPanel")?.();
   }
+  closePanelForCenter();
   if (root.dataset.mfScreen !== screen) root.dataset.mfScreen = screen;
   if (screen === "home") mountHome();
   if (screen === "chat") mountChatHead();
@@ -1866,11 +1939,17 @@ async function findEngineSoon(name) {
 /** Marinara's saved UI state (status and the one line live here). Marinara writes it
  *  about a second after a change, so a value just set here wins for a few seconds. */
 const justSet = {};
+let uiRawCache = { text: null, state: {} };
 function readUI() {
   let state = {};
   try {
-    const raw = JSON.parse(localStorage.getItem("marinara-engine-ui") || "{}");
-    state = raw?.state ?? raw ?? {};
+    // 저장된 화면 상태(JSON)가 그대로면 다시 파싱하지 않는다. 화면이 바뀔 때마다 여러 번 불린다.
+    const text = localStorage.getItem("marinara-engine-ui") || "{}";
+    if (uiRawCache.text !== text) {
+      const raw = JSON.parse(text);
+      uiRawCache = { text, state: raw?.state ?? raw ?? {} };
+    }
+    state = uiRawCache.state;
   } catch {
     // Unreadable state: show the defaults.
   }
@@ -2966,9 +3045,9 @@ function renderPreview(chat) {
       h("button", { type: "button", class: "mf-cl-pv__side", text: "이름 바꾸기 · 지우기는 Marinara 목록에서 ›", onClick: () => { closeChats(); openStock("chats"); } }),
     ),
   );
-  void loadMessages(chat.id).then((messages) => {
+  void loadRecentMessages(chat.id, 12).then(({ messages, count }) => {
     if (token !== previewToken || !messages.length) return;
-    meta.textContent = [charLabel(chat), `쪽 ${messages.length}`, relativeTime(chatTime(chat))].filter(Boolean).join(" · ");
+    meta.textContent = [charLabel(chat), `쪽 ${count}`, relativeTime(chatTime(chat))].filter(Boolean).join(" · ");
     const last = [...messages].reverse().find((message) => message.role === "assistant" && String(message.content ?? "").trim());
     if (last) excerpt.textContent = clip(String(last.content).replace(/[*_~`#>]+/g, "").replace(/\s+/g, " ").trim(), 220);
   });
@@ -4464,9 +4543,21 @@ observe(
   doc.body,
   (records) => {
     if (csQueued) return;
+    // 화면 어디서나 style이 바뀌는데(애니메이션·스크롤 위치 등), 채팅 설정창과 상관없는 변화는 건너뛴다.
+    // 창이 없을 때는 새로 생기는 경우(childList)만, 있을 때는 창과 열기 버튼 안의 변화만 본다.
+    const hasWin = !!cs.win?.isConnected || !!doc.querySelector('[data-window="chat-settings"]');
     for (const record of records) {
       const target = record.target instanceof Element ? record.target : record.target.parentElement;
       if (target?.closest(".mf-cs, .mf-home, #mf-root")) continue;
+      if (record.type === "attributes") {
+        if (!hasWin || !target?.closest('[data-window="chat-settings"], [data-chat-settings-button]')) continue;
+      } else if (!hasWin) {
+        let appears = false;
+        for (const node of record.addedNodes) {
+          if (node instanceof Element && (node.matches('[data-window="chat-settings"]') || node.querySelector('[data-window="chat-settings"]'))) appears = true;
+        }
+        if (!appears) continue;
+      }
       csQueued = true;
       marinara.setTimeout(() => {
         csQueued = false;
@@ -7855,7 +7946,7 @@ let lastTurn = null;
 
 function parseBody(init) {
   try {
-    if (typeof init?.body === "string") return JSON.parse(init.body);
+    if (typeof init?.body === "string" && init.body.length < 400000) return JSON.parse(init.body);
   } catch {
     /* 무시 */
   }
@@ -7925,19 +8016,23 @@ function watchResponse(url, init, response) {
   const path = sameOrigin ? new URL(url, location.href).pathname : "";
   const type = response.headers.get("content-type") || "";
   if (sameOrigin && type.includes("json") && /^\/api\/chats\/[^/]+\/messages(\/[^/]+\/(active-swipe|swipes)(\/.*)?)?$/.test(path)) {
-    try {
-      response
-        .clone()
-        .json()
-        .then((json) => safe("리롤 번호", noteSwipes)(json, decodeURIComponent(path.split("/")[3] || "") || null))
-        .catch(() => {});
-    } catch {
-      /* 무시 */
+    // 긴 대화방의 메시지 목록은 수 MB일 수 있어서, 복사본을 파싱하는 일은 큰 응답이면 건너뛴다(리롤 번호는 다른 경로로도 알게 된다).
+    if (!(Number(response.headers.get("content-length")) > 1500000)) {
+      try {
+        response
+          .clone()
+          .json()
+          .then((json) => safe("리롤 번호", noteSwipes)(json, decodeURIComponent(path.split("/")[3] || "") || null))
+          .catch(() => {});
+      } catch {
+        /* 무시 */
+      }
     }
     if (method === "GET") return;
   }
   if (sameOrigin && OWN_PATHS.test(path) && method === "GET") return;
-  const body = parseBody(init);
+  // 요청 본문은 답장 생성(스트림) 때만 필요하다. 이미지가 든 큰 요청까지 매번 JSON.parse하면 화면이 멈춘다.
+  const body = type.includes("text/event-stream") ? parseBody(init) : null;
 
   if (type.includes("text/event-stream")) {
     const turn = { id: `g${Date.now().toString(36)}${Math.random().toString(36).slice(2, 5)}`, at: Date.now(), chatId: body?.chatId || currentChatId(), connectionId: body?.connectionId || null, path };
@@ -7973,6 +8068,8 @@ function watchResponse(url, init, response) {
 
   if (method !== "POST" || !type.includes("json")) return;
   if (sameOrigin && OWN_PATHS.test(path)) return;
+  // 이미지 생성처럼 응답이 큰 JSON은 복사해서 다시 파싱하지 않는다(토큰 사용량은 작은 응답에만 들어 있다).
+  if (Number(response.headers.get("content-length")) > 300000) return;
   let copy;
   try {
     copy = response.clone();
