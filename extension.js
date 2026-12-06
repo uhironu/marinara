@@ -8265,10 +8265,11 @@ listen(doc, "click", (event) => {
   const crScopeOk = (w) => (m) => { const p = apProv(m).toLowerCase(); return (w.scope || "vertex") === "vertex" ? p.includes("vertex") : /google|gemini|vertex/.test(p); };
   const errText = (e) => {
     const m = String(e?.message || e);
-    return /failed to fetch|load failed|networkerror/i.test(m) ? "사이트가 브라우저에서 조회하는 걸 막았어요"
+    return /timeout|timed out|abort/i.test(m) ? "사이트가 20초 동안 답하지 않았어요"
+      : /failed to fetch|load failed|networkerror/i.test(m) ? "사이트가 브라우저에서 조회하는 걸 막았어요 (CORS)"
       : /^40[13]$/.test(m) ? "키가 거절됐어요 (편집에서 확인해 주세요)" : m.slice(0, 160);
   };
-  const getJ = (url, opt) => fetch(url, opt).then(async (r) => { if (!r.ok) { let t = ""; try { const j = await r.json(); t = j?.error?.message || j?.error_description || j?.message || ""; } catch {} throw new Error(t ? `${r.status} ${t}` : String(r.status)); } return r.json(); });
+  const getJ = (url, opt) => fetch(url, { ...(opt || {}), signal: opt?.signal || AbortSignal.timeout(20000) }).then(async (r) => { if (!r.ok) { let t = ""; try { const j = await r.json(); t = j?.error?.message || j?.error_description || j?.message || ""; } catch {} throw new Error(t ? `${r.status} ${t}` : String(r.status)); } return r.json(); });
 
   /* 구글 서비스 계정 → 접근 토큰 (모니터링 읽기 전용) */
   const gTok = new Map();
@@ -8366,7 +8367,23 @@ listen(doc, "click", (event) => {
     T.lastB = B; T.lastAt = Date.now();
     last.today = Math.max(0, T.d.b - B); last.month = Math.max(0, T.m.b - B); last.daySince = T.d.since; last.monthSince = T.m.since;
   }
-  async function crLookup(w) {
+  // FRAME 추가: 마리나라 서버가 대신 읽은 잔액 (연결 설정에 액세스 토큰·키가 있고 「Prices, plan badges and balances」가 켜져 있을 때)
+  // 브라우저는 LinkAPI 같은 사이트에 직접 묻지 못하는 경우가 많다(CORS). 마리나라 서버는 그 제한이 없다.
+  async function relayViaMarinara(w, force) {
+    const host = hostOf(w.url); if (!host) return null;
+    const list = await api("/connection-accounts").catch(() => null);
+    if (!Array.isArray(list)) return null;   // 연결 계정 기능이 없는 마리나라
+    const acc = list.filter((a) => a && hostOf(a.baseUrl) === host).sort((a, b) => (b.balanceSource ? 2 : 0) + (b.hasManagementToken ? 1 : 0) - (a.balanceSource ? 2 : 0) - (a.hasManagementToken ? 1 : 0))[0];
+    if (!acc) return null;
+    if (!acc.balanceSource) return { off: "nosrc", name: acc.name };
+    const r = await fetch(`/api/connection-accounts/${encodeURIComponent(acc.id)}/balance${force ? "?refresh=true" : ""}`, { credentials: "same-origin", headers: headers(), signal: AbortSignal.timeout(30000) });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j?.error || "마리나라 서버 " + r.status);
+    const b = j?.balance;
+    if (!b) return { off: "reads", name: acc.name };
+    return { left: b.left, used: b.used, granted: b.granted, unit: String(b.unit || "USD").toUpperCase(), scope: b.scope, notice: j.notice || "", name: acc.name };
+  }
+  async function crLookup(w, force) {
     if (w.busy) return;
     w.busy = true; render();
     try {
@@ -8467,7 +8484,19 @@ listen(doc, "click", (event) => {
       }
       const base = String(w.url || "").trim().replace(/\/+$/, "").replace(/\/v1$/, ""), key = String(w.key || "").trim();
       const tok = String(w.tok || "").trim(), uid = String(w.uid || "").trim();
-      if (!base || (!key && !tok)) { w.last = { at: Date.now(), err: "편집에서 사이트 주소와 액세스 토큰(또는 키)을 넣어 주세요" }; return; }
+      let V = null, vErr = "";
+      try { V = base ? await relayViaMarinara(w, force) : null; } catch (e) { vErr = errText(e); }
+      const VB = V && !V.off && V.left != null ? V : null;
+      const viaLast = (why) => {
+        const cur = VB.unit === "CNY" ? "CNY" : "USD";
+        if (!w.curSet) w.cur = cur;
+        const used = Number(VB.used) || 0, rem = Number(VB.left) || 0;
+        return { at: Date.now(), total: rem + used, used, rem, month: null, today: null, acct: true, via: VB.name || "마리나라", scope: VB.scope, notice: VB.notice, statErr: why || "" };
+      };
+      if (!base || (!key && !tok)) {
+        if (VB) { w.last = viaLast(""); return; }
+        w.last = { at: Date.now(), err: base && V?.off === "reads" ? "편집에서 액세스 토큰(또는 키)을 넣거나, 마리나라 연결 화면에서 「Prices, plan badges and balances」를 켜 주세요" : "편집에서 사이트 주소와 액세스 토큰(또는 키)을 넣어 주세요" }; return;
+      }
       // ① 계정 접근 토큰 (New API: 개인 설정 → 시스템 접근 토큰) — 계정 잔액과 기간별 사용액이 정확
       let acctErr = "";
       if (tok) {
@@ -8487,7 +8516,11 @@ listen(doc, "click", (event) => {
           if (!w.curSet) w.cur = cur;
           w.last = { at: Date.now(), total: rem + used, used, rem, month, today, acct: true, statErr };
           return;
-        } catch (e) { acctErr = "액세스 토큰: " + errText(e); w.last = { at: Date.now(), err: acctErr }; if (!key) return; }
+        } catch (e) {
+          acctErr = "액세스 토큰: " + errText(e);
+          if (VB) { w.last = viaLast(errText(e)); return; }   // 잔액은 마리나라가 읽어 준 것으로
+          w.last = { at: Date.now(), err: acctErr, vErr, off: V?.off || "" }; if (!key) return;
+        }
       }
       // ② API 키로: 키들이 지금까지 쓴 총액을 재서 기록 → 오늘·이번 달 = 지금 − 기준점, 잔액 = 적어 둔 잔액 − 그 뒤로 쓴 만큼
       try {
@@ -8549,8 +8582,11 @@ listen(doc, "click", (event) => {
         } catch (e) { logInfo = "사용 기록: " + errText(e); }
         // 실시간 단가표 (6시간마다)
         if (!w.lp || Date.now() - (w.lp.at || 0) > 6 * 3600000) relayPricing(w, base).catch(() => {});
-        w.last = { at: Date.now(), trk: true, src, used: U, today, month, daySince, monthSince, rem, total: rem != null ? Number(w.rbal) : null, acctErr, logInfo };
-      } catch (e) { w.last = { at: Date.now(), err: (acctErr ? acctErr + " · " : "") + "키: " + errText(e) }; }
+        w.last = { at: Date.now(), trk: true, src, used: U, today, month, daySince, monthSince, rem: VB ? Number(VB.left) || 0 : rem, total: VB ? null : rem != null ? Number(w.rbal) : null, acctErr, logInfo, via: VB ? VB.name || "마리나라" : "" };
+      } catch (e) {
+        if (VB) { w.last = viaLast(errText(e)); return; }
+        w.last = { at: Date.now(), err: (acctErr ? acctErr + " · " : "") + "키: " + errText(e), vErr, off: V?.off || "" };
+      }
     } finally { w.busy = false; savePrefs(); render(); }
   }
   function crAuto() {
@@ -8639,15 +8675,22 @@ listen(doc, "click", (event) => {
       extra += `<div class="mlh-rc-line"><span>이번 달</span><i></i><b>${money(PR.month)}</b><em>${won(PR.month, rate)}</em></div>`;
       extra += `<div class="mlh-cr-tag">${L.src === "logs" ? (PR.fm > 0 ? `사이트 사용 기록 기준 · ${esc(sinceTxt(L.monthSince))} 이전은 마리나라 채팅으로 어림` : "✓ 사이트 사용 기록 기준") : PR.fm > 0 || PR.ft > 0 ? `${esc(sinceTxt(L.monthSince))} 이전은 마리나라 채팅으로 어림 · 이후는 사이트 자체 집계` : `${esc(sinceTxt(L.monthSince))}부터 셈 (사이트 자체 집계)`}</div>`;
       extra += `<div class="mlh-cr-tag">${esc(L.logInfo || "")}${w.lp ? ` · ${w.lp.err ? "실시간 단가: " + esc(w.lp.err) : `✓ 실시간 단가 · 모델 ${w.lp.n}개`}` : ""}</div>`;
+      if (L.via) extra += `<div class="mlh-cr-tag">✓ 잔액은 마리나라 서버가 「${esc(L.via)}」 연결로 읽었어요</div>`;
       if (rem == null) warn = "사이트에 보이는 잔액을 편집에서 한 번 적어 주세요. 키가 쓴 만큼 알아서 줄어들어요.";
       chk = L.at;
     } else if (w.last && !w.last.err && w.last.total >= 0) {
       total = w.last.total; rem = w.last.rem; sub = w.last.acct ? `누적 사용 ${money(w.last.used)}` : `이 키: 한도 ${money(w.last.total)} 중 ${money(w.last.used)} 사용`;
       if (w.last.today != null) extra += `<div class="mlh-rc-line"><span>오늘</span><i></i><b>${money(w.last.today)}</b><em>${won(w.last.today, rate)}</em></div>`;
       if (w.last.month != null) extra += `<div class="mlh-rc-line"><span>이번 달</span><i></i><b>${money(w.last.month)}</b><em>${won(w.last.month, rate)}</em></div>`;
-      if (w.last.acct) extra += `<div class="mlh-cr-tag">${w.last.statErr ? `오늘·이번 달 사용액을 못 읽었어요 (${esc(w.last.statErr)}) · 토큰에 사용량 읽기 권한이 있는지 확인해 주세요` : "✓ 액세스 토큰으로 사이트 계정 잔액·사용액을 읽었어요"}</div>`;
+      if (w.last.acct && w.last.via) extra += `<div class="mlh-cr-tag">✓ 마리나라 서버가 「${esc(w.last.via)}」 연결로 ${w.last.scope === "key" ? "이 키의 한도를" : "계정 잔액을"} 읽었어요${w.last.notice === "linkapi_missing_profile_read" ? " · 연결의 액세스 토큰에 프로필 읽기 권한이 없어 키 기준이에요" : w.last.notice === "linkapi_token_rejected" ? " · 연결의 액세스 토큰이 거절돼 키 기준이에요" : ""}</div><div class="mlh-cr-tag">오늘·이번 달은 브라우저에서 사이트에 직접 못 물어서 채팅 기록으로 어림해요${w.last.statErr ? ` (${esc(w.last.statErr)})` : ""}</div>`;
+      else if (w.last.acct) extra += `<div class="mlh-cr-tag">${w.last.statErr ? `오늘·이번 달 사용액을 못 읽었어요 (${esc(w.last.statErr)}) · 토큰에 사용량 읽기 권한이 있는지 확인해 주세요` : "✓ 액세스 토큰으로 사이트 계정 잔액·사용액을 읽었어요"}</div>`;
       chk = w.last.at;
-    } else { err = w.last?.err || ""; chk = w.last?.at || 0; }
+    } else {
+      err = w.last?.err || ""; chk = w.last?.at || 0;
+      // FRAME 추가: 브라우저가 막혔을 때 마리나라 서버로 읽는 방법 안내
+      if (mode === "relay" && w.last && (w.last.off || /CORS|답하지 않았어요/.test(err))) warn = w.last.off === "nosrc" ? "마리나라의 이 사이트 연결은 잔액을 읽을 수 없는 종류예요." : "브라우저는 이 사이트에 직접 묻지 못해요. 마리나라 연결 화면에서 이 사이트 연결에 액세스 토큰(또는 키)을 넣고 「Prices, plan badges and balances」를 켜면 마리나라 서버가 대신 잔액을 읽어 줘요.";
+      if (w.last?.vErr) err += (err ? " · " : "") + "마리나라 서버: " + w.last.vErr;
+    }
     const pct = rem != null && total > 0 ? Math.max(0, Math.min(100, rem / total * 100)) : 0;
     const title = esc(w.name || (mode === "gc" ? "Google Cloud" : mode === "nano" ? "NanoGPT" : mode === "ds" ? "DeepSeek" : mode === "or" ? "OpenRouter" : "API 크레딧"));
     const tag = mode === "gc" ? `무료 체험 · ${KRW ? (Number(w.tot) ? money(Number(w.tot)) : "₩") : "$" + (Number(w.tot) || 300)}` : mode === "nano" ? "잔액 · 구독" : mode === "ds" ? "잔액 · API.DEEPSEEK.COM" : mode === "or" ? "크레딧 · OPENROUTER.AI" : esc(String(w.url || "").replace(/^https?:\/\//, "").replace(/\/.*$/, "") || "중계 API");
@@ -8717,7 +8760,7 @@ listen(doc, "click", (event) => {
     if (t.closest("[data-apall]")) { ap.allModels = !ap.allModels; render(); return true; }
     const cr = t.closest("[data-crre]"); if (cr) {
       const w = widById(cr.dataset.crre);
-      if (w) { if (w.mon) w.mon.chk = 0; if (w.mode === "gc" && !w.sa && hasG(w) && !oValid(w)) gSignIn(w); else crLookup(w); }
+      if (w) { if (w.mon) w.mon.chk = 0; if (w.mode === "gc" && !w.sa && hasG(w) && !oValid(w)) gSignIn(w); else crLookup(w, true); }
       return true;
     }
     const b = t.closest("[data-wa]"); if (!b) return false;
@@ -9606,7 +9649,7 @@ listen(doc, "click", (event) => {
   cleanups.push(() => clearInterval(tick));
 
 
-  loadPrefs().then(() => { if (!wid().some(w => w.kind === "rcpt")) { wid().push({id: newWid(), kind: "rcpt", col: 1, slot: 9}); savePrefs(); } sync(); });
+  loadPrefs().then(() => { for (const x of wid()) delete x.busy; if (!wid().some(w => w.kind === "rcpt")) { wid().push({id: newWid(), kind: "rcpt", col: 1, slot: 9}); savePrefs(); } sync(); });
 
   if (typeof marinara !== "undefined" && marinara.onCleanup) {
     marinara.onCleanup(() => {

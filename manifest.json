@@ -3,7 +3,7 @@
   "version": 1,
   "config": {
     "name": "MARINARA FRAME",
-    "version": "0.5.0",
+    "version": "0.5.1",
     "description": "A book-like theme for Marinara Engine with integrated Extension Drawer and API Receipt & Credit page (Mallang receipt module, Korean UI, per-reply receipt button and per-chat cost; warm book styling and auto-closing side panels).",
     "runtime": "client",
     "enabled": false,
