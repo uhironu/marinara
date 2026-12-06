@@ -6938,6 +6938,75 @@ grid-template-columns: minmax(0, 1fr) 146px;
 }
 }
 
+/* 대화 화면: 답장별 영수증 쪽지 · 머리띠의 「이 대화」 금액 */
+:root[data-mf="on"] .mf-rcv-pop {
+position: fixed;
+z-index: 10080;
+width: min(320px, calc(100vw - 16px));
+max-height: min(70vh, 560px);
+overflow-y: auto;
+padding: 14px 16px 12px;
+border: 1px solid var(--mf-line);
+border-radius: 12px;
+background: var(--mf-page);
+box-shadow: 0 12px 32px rgb(43 43 43 / .14);
+}
+:root[data-mf="on"] .mf-rcv-pop .mf-rcv-pop__head {
+display: flex;
+align-items: center;
+justify-content: space-between;
+padding-bottom: 8px;
+border-bottom: 1px solid var(--mf-rule);
+}
+:root[data-mf="on"] .mf-rcv-pop .mf-rcv-pop__head b {
+color: var(--mf-accent-deep);
+font-size: 12px;
+letter-spacing: 1px;
+}
+:root[data-mf="on"] .mf-rcv-pop .mlh-rc-big {
+margin: 12px 0 8px;
+}
+:root[data-mf="on"] .mf-rcv-pop .mlh-rc-big b {
+font-size: 28px;
+}
+:root[data-mf="on"] .mf-rcv-pop .mlh-rc-items + .mlh-rc-items {
+margin-top: 6px;
+}
+:root[data-mf="on"] .mf-rcv-pop .mlh-rc-foot {
+justify-content: space-between;
+margin-top: 10px;
+}
+:root[data-mf="on"] .mf-rcv-pop .mlh-rc-thx {
+margin-top: 6px;
+}
+:root[data-mf="on"] .mf-rcv-chip {
+display: inline-flex;
+flex: none;
+align-items: center;
+gap: 6px;
+height: 28px;
+margin-left: auto;
+padding: 0 12px;
+border: 1px solid var(--mf-line-2);
+border-radius: var(--mf-pill);
+background: var(--mf-page);
+color: var(--mf-ink-3);
+font: 12px var(--mf-font);
+cursor: pointer;
+}
+:root[data-mf="on"] .mf-rcv-chip b {
+color: var(--mf-ink);
+font-weight: 700;
+font-variant-numeric: tabular-nums;
+}
+:root[data-mf="on"] .mf-chat-head .mf-rcv-chip {
+pointer-events: auto;
+}
+:root[data-mf="on"] .mf-rcv-chip:hover {
+border-color: var(--mf-accent-line);
+color: var(--mf-accent-deep);
+}
+
 /* 마리나라 2.5.3: 사이드 패널 목록은 화면에 보이는 줄만 그리는 가상 목록(PanelVirtualList)이라 한 줄에 카드 하나씩 놓인다.
    책장 배치(테마 JS의 placeShelf)가 붙지 않은 목록의 캐릭터·페르소나 카드만 가로로 긴 한 줄 카드로 꾸민다. */
 :root[data-mf="on"] [data-virtual-list] > [data-index] {

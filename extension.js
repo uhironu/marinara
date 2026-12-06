@@ -3411,6 +3411,9 @@ function openReceipt() {
   showView("receipt");
   doc.dispatchEvent(new CustomEvent("mf:receipt-view"));
 }
+// 대화 화면의 영수증 쪽지에서 「API 영수증 열기」를 누르면
+doc.addEventListener("mf:open-receipt", openReceipt);
+cleanups.push(() => doc.removeEventListener("mf:open-receipt", openReceipt));
 
 const lineOf = (text, fallback) => String(text ?? "").replace(/\s+/g, " ").trim() || fallback;
 const dateOf = (ms) => (ms ? new Date(ms).toLocaleDateString("ko-KR", { month: "2-digit", day: "2-digit" }).replace(/\.\s?/g, ".").replace(/\.$/, "") : "");
@@ -8149,6 +8152,7 @@ listen(doc, "click", (event) => {
     }
     for (const w of wid()) {
       if (w.kind !== "credit" || w.mode !== "relay" || !w.last || !(w.last.acct || w.last.trk)) continue;
+      if (w.last.acct && w.last.month == null) continue;
       if (!relayConns(w).length) continue;
       const cur = w.cur === "CNY" ? "CNY" : "USD", hit = relayMatcher(w), PR = relayPeriods(w) || {};
       // 이 사이트로 보낸 채팅 몫은 종류별 칸에서 빼고, 사이트가 센 금액으로 따로 한 줄
@@ -8400,7 +8404,7 @@ listen(doc, "click", (event) => {
             if (!j) throw new Error("예상과 다른 응답");
             td += Number(j.usage_daily) || 0; mo += Number(j.usage_monthly) || 0; used += Number(j.usage) || 0; last.keys++;
             if (j.limit != null && j.limit_remaining != null) { lim += Number(j.limit) || 0; limRem += Number(j.limit_remaining) || 0; limN++; }
-          } catch (e) { errs.push("Key: " + errText(e)); }
+          } catch (e) { errs.push("키: " + errText(e)); }
         }
         if (last.keys) { last.today = td; last.month = mo; last.used = used; }
         // 계정 잔액: 관리 키(없으면 첫 키)로 /credits → 안 되면 적어 둔 잔액에서 쓴 만큼 빼기 → 안 되면 키 한도
@@ -8436,7 +8440,7 @@ listen(doc, "click", (event) => {
               }
             }
             last.nu = { days, today: iso(now), month: mFrom, at: Date.now() };
-          } catch (e) { last.errUse = "Usage: " + errText(e); }
+          } catch (e) { last.errUse = "사용 기록: " + errText(e); }
         }
         if (w.key) {
           try { const j = await getJ("https://nano-gpt.com/api/check-balance", { method: "POST", headers: { "x-api-key": nkeys[0] || String(w.key).trim() } }); last.bal = Number(j.usd_balance); if (!(last.bal >= 0)) throw new Error("예상과 다른 응답"); }
@@ -8452,7 +8456,7 @@ listen(doc, "click", (event) => {
             if (!u) throw lastE || new Error("no subscription");
             const win = (x, lim) => x ? { used: x.used, rem: x.remaining, pct: x.percentUsed, reset: x.resetAt, lim } : null;
             last.sub = { active: !!u.active, state: u.state || "", d: win(u.dailyInputTokens, u.limits?.dailyInputTokens), wk: win(u.weeklyInputTokens, u.limits?.weeklyInputTokens), end: u.currentPeriodEnd || null };
-          } catch (e) { last.errSub = "Subscription: " + errText(e); }
+          } catch (e) { last.errSub = "구독: " + errText(e); }
         }
         if (last.bal >= 0) balTrack(w, last, last.bal);
         if (last.nu) {
@@ -8478,12 +8482,12 @@ listen(doc, "click", (event) => {
           const rem = conv(me.data?.quota), used = conv(me.data?.used_quota);
           const now = new Date(), sec = (t) => Math.floor(t / 1000);
           const stat = async (from) => { const j = await getJ(`${base}/api/log/self/stat?type=0&start_timestamp=${sec(from)}&end_timestamp=${sec(Date.now())}`, { headers: h }); if (j && j.success === false) throw new Error(j.message || "거절됨"); return conv(j.data?.quota); };
-          let today = null, month = null;
-          try { today = await stat(new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime()); month = await stat(new Date(now.getFullYear(), now.getMonth(), 1).getTime()); } catch {}
+          let today = null, month = null, statErr = "";
+          try { today = await stat(new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime()); month = await stat(new Date(now.getFullYear(), now.getMonth(), 1).getTime()); } catch (e) { statErr = errText(e); }
           if (!w.curSet) w.cur = cur;
-          w.last = { at: Date.now(), total: rem + used, used, rem, month, today, acct: true };
+          w.last = { at: Date.now(), total: rem + used, used, rem, month, today, acct: true, statErr };
           return;
-        } catch (e) { acctErr = "Access token: " + errText(e); w.last = { at: Date.now(), err: acctErr }; if (!key) return; }
+        } catch (e) { acctErr = "액세스 토큰: " + errText(e); w.last = { at: Date.now(), err: acctErr }; if (!key) return; }
       }
       // ② API 키로: 키들이 지금까지 쓴 총액을 재서 기록 → 오늘·이번 달 = 지금 − 기준점, 잔액 = 적어 둔 잔액 − 그 뒤로 쓴 만큼
       try {
@@ -8546,7 +8550,7 @@ listen(doc, "click", (event) => {
         // 실시간 단가표 (6시간마다)
         if (!w.lp || Date.now() - (w.lp.at || 0) > 6 * 3600000) relayPricing(w, base).catch(() => {});
         w.last = { at: Date.now(), trk: true, src, used: U, today, month, daySince, monthSince, rem, total: rem != null ? Number(w.rbal) : null, acctErr, logInfo };
-      } catch (e) { w.last = { at: Date.now(), err: (acctErr ? acctErr + " · " : "") + "Key: " + errText(e) }; }
+      } catch (e) { w.last = { at: Date.now(), err: (acctErr ? acctErr + " · " : "") + "키: " + errText(e) }; }
     } finally { w.busy = false; savePrefs(); render(); }
   }
   function crAuto() {
@@ -8641,6 +8645,7 @@ listen(doc, "click", (event) => {
       total = w.last.total; rem = w.last.rem; sub = w.last.acct ? `누적 사용 ${money(w.last.used)}` : `이 키: 한도 ${money(w.last.total)} 중 ${money(w.last.used)} 사용`;
       if (w.last.today != null) extra += `<div class="mlh-rc-line"><span>오늘</span><i></i><b>${money(w.last.today)}</b><em>${won(w.last.today, rate)}</em></div>`;
       if (w.last.month != null) extra += `<div class="mlh-rc-line"><span>이번 달</span><i></i><b>${money(w.last.month)}</b><em>${won(w.last.month, rate)}</em></div>`;
+      if (w.last.acct) extra += `<div class="mlh-cr-tag">${w.last.statErr ? `오늘·이번 달 사용액을 못 읽었어요 (${esc(w.last.statErr)}) · 토큰에 사용량 읽기 권한이 있는지 확인해 주세요` : "✓ 액세스 토큰으로 사이트 계정 잔액·사용액을 읽었어요"}</div>`;
       chk = w.last.at;
     } else { err = w.last?.err || ""; chk = w.last?.at || 0; }
     const pct = rem != null && total > 0 ? Math.max(0, Math.min(100, rem / total * 100)) : 0;
@@ -8666,7 +8671,7 @@ listen(doc, "click", (event) => {
           ${hasG(w) ? "" : chips("집계 범위", "crscope", w, "scope", [["vertex", "Vertex만"], ["google", "구글 전체"]])}
           <div class="mlh-empty">잔액을 적을 때마다 그때부터 다시 세요. 금액은 API 영수증의 단가로 계산해요.</div>`,
       relay: () => `${fld("url", "사이트 주소", "url", "https://api.linkapi.ai", 'autocomplete="off"')}
-          ${fld("tok", "액세스 토큰 (선택 · 브라우저에서 막는 사이트도 있어요)", "password", "계정 페이지에 있는 긴 토큰", 'autocomplete="off"')}
+          ${fld("tok", "액세스 토큰 (선택 · 개인 설정 › 액세스 토큰, 프로필·사용량 읽기 권한 필요)", "password", "계정 페이지에 있는 긴 토큰", 'autocomplete="off"')}
           ${fld("uid", "사용자 ID · 같은 페이지에 있어요", "text", "예: 1234", 'autocomplete="off" inputmode="numeric"')}
           ${fld("key", "API 키 · 이 사이트에서 쓰는 키를 모두, 띄어쓰기로 구분", "password", "sk-aaa sk-bbb …", 'autocomplete="off"')}
           ${fld("mul", "어림 계산용 단가 배율 (LinkAPI: 1.6 · 호출당 과금·-r 모델 제외)", "number", /linkapi/i.test(hostOf(w.url)) ? "1.6" : "1", 'min="0" step="any"')}
@@ -9362,6 +9367,197 @@ listen(doc, "click", (event) => {
     }
   }
 
+  /* ── FRAME 추가: 답장마다 영수증 버튼 + 이 대화에 쓴 금액 ──
+   * 대화의 메시지를 읽어(다시 생성한 답장 포함) 답장마다 토큰과 금액을 셈한다. 단가·환율·표시 통화는 API 영수증 설정을 그대로 쓴다. */
+  const cc = new Map();   // chatId → { at, busy, msgs: Map(메시지 id → { main, tries, sc }), all: [...] }
+  const CC_ICON = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3h12v18l-3-2-3 2-3-2-3 2V3Z"/><path d="M9 8h6M9 12h6"/></svg>';
+  const CC_BTN_CLASS = "inline-flex h-[1.7em] w-[1.7em] shrink-0 items-center justify-center rounded-md p-0 text-[0.8125rem] leading-none transition-all active:scale-90 text-foreground/40 hover:bg-foreground/10 hover:text-foreground/70";
+  const ccGen = (ex) => { const g = parseX(ex).generationInfo; return g && typeof g === "object" ? g : null; };
+  function ccItem(g) {
+    if (!g) return null;
+    const th = Number(g.tokensReasoning) || 0, gg = /google|gemini|vertex/i.test(String(g.provider || ""));
+    const p = Number(g.tokensPrompt) || 0, o = (Number(g.tokensCompletion) || 0) + (gg ? th : 0);
+    if (!p && !o) return null;
+    return { m: `${g.provider || "?"}${SEP}${g.model || "unknown"}`, model: String(g.model || "unknown"), p, o, th, cache: Number(g.tokensCachedPrompt) || 0, n: Math.max(1, Number(g.requestCount) || 1) };
+  }
+  function ccSum(list) {
+    const t = { cost: 0, unpriced: 0, p: 0, o: 0, n: 0 };
+    for (const x of list) { const c = apCost(x.m, x.p, x.o, x.n); t.p += x.p; t.o += x.o; t.n += x.n; if (c == null) t.unpriced += x.n; else t.cost += c; }
+    return t;
+  }
+  const ccKey = (C) => `${C?.at || 0}|${C?.err || ""}|${C?.busy ? 1 : 0}`;
+  const ccDisp = () => (apw().disp === "USD" ? "USD" : "KRW");
+  const ccShow = (vUSD) => fmtCur(fromUSD(vUSD, ccDisp()), ccDisp());
+  const ccSub = (vUSD) => (ccDisp() === "KRW" ? usd(vUSD) : won(vUSD, usdKrw()));
+  const ccChatId = (el) => el?.closest?.("[data-chat-id]")?.dataset.chatId || document.querySelector("textarea[data-chat-id]")?.dataset.chatId || "";
+  function ccScan(chatId) {
+    const C = cc.get(chatId) || { at: 0, busy: null, msgs: new Map(), all: [] };
+    cc.set(chatId, C);
+    if (C.busy) return C.busy;
+    C.busy = (async () => {
+      if (!(data.conns || []).length) { try { const conns = await api("/connections"); data.conns = Array.isArray(conns) ? conns : []; } catch { /* 단가는 기본값으로 */ } }
+      fxLoad(false);
+      const msgs = new Map(), all = [];
+      let before = "", pages = 0;
+      while (pages++ < 100) {
+        const rows = await api(`/chats/${encodeURIComponent(chatId)}/messages?limit=${AP_PAGE}${before ? "&before=" + encodeURIComponent(before) : ""}`);
+        if (!Array.isArray(rows) || !rows.length) break;
+        for (const msg of rows) {
+          if (msg.role === "user") continue;
+          const id = String(msg.id), main = ccItem(ccGen(msg.extra)), sc = Number(msg.swipeCount) || 0;
+          let tries = main ? [main] : [];
+          if (sc > 1) {
+            const old = C.msgs.get(id);   // 다시 생성 기록은 개수가 그대로면 지난번 것을 쓴다
+            if (old && old.sc === sc && old.tries.length) tries = old.tries;
+            else {
+              const sw = await api(`/chats/${encodeURIComponent(chatId)}/messages/${encodeURIComponent(msg.id)}/swipes`).catch(() => null);
+              if (Array.isArray(sw) && sw.length) tries = sw.map((x) => ccItem(ccGen(x.extra))).filter(Boolean);
+            }
+          }
+          if (main || tries.length) msgs.set(id, { main, tries, sc });
+          all.push(...tries);
+        }
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        if (rows.length < AP_PAGE) break;
+        const first = rows[0];
+        before = `${first.createdAt}|${encodeURIComponent(first.id)}`;
+      }
+      C.msgs = msgs; C.all = all; C.at = Date.now(); C.err = "";
+    })().catch((e) => { C.err = String(e?.message || e); }).finally(() => { C.busy = null; ccPaint(chatId); });
+    return C.busy;
+  }
+
+  // 대화 화면: 답장 메뉴에 영수증 버튼, 롤플레이 머리띠에 「이 대화」 금액
+  let ccCount = "", ccTimer = 0;
+  function ccSync() {
+    const msgs = document.querySelectorAll('[data-message-role="assistant"][data-message-id]');
+    for (const message of msgs) {
+      const actions = message.querySelector(".mari-message-actions");
+      const sample = actions ? null : [...message.querySelectorAll(".mari-chat-message-action")].find((b) => b.closest("[data-message-id]") === message);
+      const row = actions || sample?.parentElement;
+      if (!row || row.querySelector(":scope > .mf-rcv-msgbtn")) continue;
+      const like = sample || [...row.children].find((el) => el instanceof HTMLButtonElement) || null;
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = `${like ? like.className.replace(/\bmari-[\w-]*thinking[\w-]*\b/g, "").trim() : CC_BTN_CLASS} mf-rcv-msgbtn`;
+      b.title = "이 답장의 API 영수증"; b.setAttribute("aria-label", b.title);
+      b.dataset.ccMsg = message.getAttribute("data-message-id") || "";
+      b.innerHTML = CC_ICON;
+      b.tabIndex = row.getAttribute("aria-hidden") === "true" ? -1 : 0;
+      if (actions) actions.insertBefore(b, actions.lastElementChild || null); else row.append(b);
+    }
+    const head = document.querySelector(".mf-chat-head");
+    const chatId = msgs.length ? ccChatId(msgs[0]) : document.querySelector("textarea[data-chat-id]")?.dataset.chatId || "";
+    if (head && chatId && !head.querySelector(".mf-rcv-chip")) {
+      const chip = document.createElement("button");
+      chip.type = "button"; chip.className = "mf-rcv-chip"; chip.dataset.ccChat = "";
+      chip.title = "이 대화에 쓴 API 금액"; chip.innerHTML = `${CC_ICON}<span>이 대화</span><b>…</b>`;
+      head.append(chip);
+    }
+    // 답장 수가 바뀌면(새 답장·다시 생성·다른 대화) 조금 기다렸다가 다시 센다
+    const key = chatId ? `${chatId}:${msgs.length}:${msgs[msgs.length - 1]?.getAttribute("data-message-id") || ""}` : "";
+    if (key && key !== ccCount) {
+      ccCount = key; clearTimeout(ccTimer);
+      const C = cc.get(chatId);
+      ccTimer = setTimeout(() => { if (!C || Date.now() - C.at > 15000) ccScan(chatId); }, C ? 4000 : 600);
+    }
+    if (chatId) ccPaint(chatId);
+  }
+  cleanups.push(() => clearTimeout(ccTimer));
+  function ccPaint(chatId) {
+    const C = cc.get(chatId);
+    const chip = document.querySelector(".mf-chat-head .mf-rcv-chip");
+    if (chip && ccChatId(chip) === chatId) {
+      const b = chip.querySelector("b");
+      const txt = !C || (!C.at && C.busy) ? "…" : C.err && !C.at ? "—" : (() => { const t = ccSum(C.all); return t.n ? ccShow(t.cost) + (t.unpriced ? "+" : "") : "—"; })();
+      if (b && b.textContent !== txt) b.textContent = txt;
+    }
+    if (ccPop && ccPop.dataset.chat === chatId && !C?.at && ccPop.dataset.at !== ccKey(C)) ccFill();
+    if (!C?.at) return;
+    for (const btn of document.querySelectorAll(".mf-rcv-msgbtn")) {
+      const x = C.msgs.get(btn.dataset.ccMsg);
+      const c = x?.main ? apCost(x.main.m, x.main.p, x.main.o, x.main.n) : null;
+      const tip = c != null ? `API 영수증 · ${ccShow(c)}` : "이 답장의 API 영수증";
+      if (btn.title !== tip) { btn.title = tip; btn.setAttribute("aria-label", tip); }
+    }
+    // 쪽지는 새로 센 결과가 나왔을 때만 다시 그린다 (그리면 DOM이 바뀌어 감시자가 또 부르므로)
+    if (ccPop && ccPop.dataset.chat === chatId && ccPop.dataset.at !== ccKey(C)) ccFill();
+  }
+
+  // 영수증 쪽지 (답장 버튼이나 머리띠 금액을 누르면)
+  let ccPop = null, ccAnchor = null;
+  function ccClose() { ccPop?.remove(); ccPop = null; ccAnchor = null; }
+  cleanups.push(() => { ccClose(); document.querySelectorAll(".mf-rcv-msgbtn, .mf-rcv-chip").forEach((el) => el.remove()); });
+  function ccOpen(anchor, chatId, msgId) {
+    if (ccPop && ccAnchor === anchor) { ccClose(); return; }
+    ccClose();
+    ccAnchor = anchor;
+    ccPop = document.createElement("div");
+    ccPop.className = "mf-ui mf-rcv mf-rcv-pop";
+    ccPop.setAttribute("role", "dialog"); ccPop.setAttribute("aria-label", "API 영수증");
+    ccPop.dataset.chat = chatId; ccPop.dataset.msg = msgId || "";
+    document.body.append(ccPop);
+    ccFill();
+    const C = cc.get(chatId);
+    if (!C || Date.now() - C.at > 15000 || (msgId && !C.msgs.has(msgId))) ccScan(chatId);
+  }
+  function ccPlace() {
+    if (!ccPop || !ccAnchor?.isConnected) return;
+    const r = ccAnchor.getBoundingClientRect(), w = ccPop.offsetWidth, hgt = ccPop.offsetHeight;
+    const left = Math.max(8, Math.min(r.left + r.width / 2 - w / 2, innerWidth - w - 8));
+    let top = r.bottom + 8;   // 아래에 안 들어가면 위로, 위에도 안 들어가면 화면 안쪽 끝에 붙인다
+    if (top + hgt > innerHeight - 8) top = r.top - hgt - 8 >= 8 ? r.top - hgt - 8 : Math.max(8, innerHeight - hgt - 8);
+    ccPop.style.left = `${Math.round(left)}px`;
+    ccPop.style.top = `${Math.round(top)}px`;
+  }
+  function ccFill() {
+    if (!ccPop) return;
+    const chatId = ccPop.dataset.chat, msgId = ccPop.dataset.msg, C = cc.get(chatId);
+    const line = (a, b, c = "") => `<div class="mlh-rc-line"><span>${a}</span><i></i><b>${b}</b>${c ? `<em>${c}</em>` : ""}</div>`;
+    const money = (v) => (v == null ? "?" : ccShow(v));
+    let body = "";
+    if (!C?.at) body = `<div class="mlh-empty">${C?.err ? "대화 기록을 읽지 못했어요: " + esc(C.err) : "대화 기록을 읽는 중…"}</div>`;
+    else {
+      const x = msgId ? C.msgs.get(msgId) : null;
+      if (msgId) {
+        if (!x?.main) body += `<div class="mlh-empty">${C.busy ? "읽는 중…" : "이 답장에는 토큰 기록이 없어요 (마리나라가 사용량을 받지 못한 답장)"}</div>`;
+        else {
+          const m = x.main, c = apCost(m.m, m.p, m.o, m.n);
+          body += `<div class="mlh-rc-big"><span>이 답장</span><b>${money(c)}</b><em>${c != null ? ccSub(c) : "단가가 없어요"}</em></div>`;
+          body += `<div class="mlh-rc-items">${line("모델", esc(m.model))}${line("입력", kTok(m.p) + " 토큰", m.cache ? "캐시 " + kTok(m.cache) : "")}${line("출력", kTok(m.o) + " 토큰", m.th ? "생각 " + kTok(m.th) : "")}${m.n > 1 ? line("요청", m.n + "회") : ""}</div>`;
+          if (x.tries.length > 1) { const t = ccSum(x.tries); body += `<div class="mlh-rc-items">${line(`다시 생성 포함 ${x.tries.length}번`, money(t.cost) + (t.unpriced ? "+" : ""))}</div>`; }
+        }
+        body += `<div class="mlh-rc-cut"></div>`;
+      }
+      const t = ccSum(C.all), by = {};
+      for (const it of C.all) { const k = it.model, c = apCost(it.m, it.p, it.o, it.n); const r = by[k] || (by[k] = { n: 0, cost: 0, priced: true }); r.n += it.n; if (c == null) r.priced = false; else r.cost += c; }
+      const top = Object.entries(by).sort((a, b) => b[1].cost - a[1].cost || b[1].n - a[1].n).slice(0, 4);
+      body += `<div class="mlh-rc-sub">이 대화 합계</div>`;
+      body += `<div class="mlh-rc-items">${line("금액", t.n ? money(t.cost) + (t.unpriced ? "+" : "") : "—", t.n ? ccSub(t.cost) : "")}${line("답장", t.n + "회", "다시 생성 포함")}${line("토큰", `${kTok(t.p)}↑ ${kTok(t.o)}↓`)}</div>`;
+      if (top.length > 1) body += `<div class="mlh-rc-items">${top.map(([k, r]) => line(`<small>└</small> ${esc(k)}`, r.priced ? money(r.cost) : "?", r.n + "회")).join("")}</div>`;
+      if (t.unpriced) body += `<div class="mlh-rc-note">✎ 단가 없는 답장 ${t.unpriced}개는 빠졌어요 · API 영수증 › 편집에서 적어 주세요</div>`;
+    }
+    ccPop.dataset.at = ccKey(C);
+    ccPop.innerHTML = `<div class="mlh-root"><div class="mf-rcv-pop__head"><b>API 영수증</b><button type="button" class="mlh-wxre" data-cc-x title="닫기" aria-label="닫기">×</button></div>${body}
+      <div class="mlh-rc-foot"><span>${C?.busy ? "다시 세는 중…" : C?.at ? "확인 " + esc(tm(C.at)) : ""}</span><button type="button" class="mlh-link" data-cc-all>API 영수증 열기</button></div>
+      <div class="mlh-rc-thx">어림값이에요 · 실제 청구액과 다를 수 있어요</div></div>`;
+    ccPlace();
+  }
+  listen(document, "click", (e) => {
+    const t = e.target instanceof Element ? e.target : null;
+    if (!t) return;
+    const btn = t.closest(".mf-rcv-msgbtn");
+    if (btn) { e.preventDefault(); e.stopPropagation(); ccOpen(btn, ccChatId(btn), btn.dataset.ccMsg); return; }
+    const chip = t.closest(".mf-rcv-chip");
+    if (chip) { e.preventDefault(); e.stopPropagation(); ccOpen(chip, ccChatId(chip), ""); return; }
+    if (!ccPop) return;
+    if (t.closest("[data-cc-x]")) { ccClose(); return; }
+    if (t.closest("[data-cc-all]")) { ccClose(); document.dispatchEvent(new CustomEvent("mf:open-receipt")); return; }
+    if (!ccPop.contains(t)) ccClose();
+  }, true);
+  listen(document, "keydown", (e) => { if (e.key === "Escape" && ccPop) { e.stopPropagation(); ccClose(); } }, true);
+  listen(window, "resize", () => ccPlace());
+
   /* ── 붙이기 / 떼기 ── */
   function sync() {
     const h = home();
@@ -9396,7 +9592,7 @@ listen(doc, "click", (event) => {
   }, true);
 
   let raf = 0;
-  const mo = new MutationObserver(() => { if (!raf) raf = requestAnimationFrame(() => { raf = 0; sync(); }); });
+  const mo = new MutationObserver(() => { if (!raf) raf = requestAnimationFrame(() => { raf = 0; sync(); ccSync(); }); });
   mo.observe(document.body, { childList: true, subtree: true });
   listen(document, "mf:receipt-view", () => sync());
   cleanups.push(() => mo.disconnect());
