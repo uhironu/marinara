@@ -421,10 +421,11 @@ display: none !important;
 :root[data-mf="on"][data-mf-overpanel] .mari-window-bubble:not([data-chat-widget-preview] *) {
 visibility: hidden !important;
 }
-:root[data-mf="on"] [data-component="HomeBrowserHub"]:has(> .mf-home) {
+:root[data-mf="on"] [data-component="HomeBrowserHub"] {
 position: relative;
 }
-:root[data-mf="on"] [data-component="HomeBrowserHub"]:has(> .mf-home) > :not(.mf-home) {
+/* FRAME 홈이 붙기 전(홈이 막 그려진 순간)에도 마리나라 원래 홈 내용은 감춘다. 예전엔 FRAME 홈이 붙은 뒤에야 감춰서 원래 디자인이 잠깐 보였다. */
+:root[data-mf="on"] [data-component="HomeBrowserHub"] > :not(.mf-home) {
 display: none !important;
 }
 :root[data-mf="on"] .mf-home {
