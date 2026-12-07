@@ -5266,6 +5266,8 @@ listen(doc, "click", (event) => {
         hostFloats = launcherSized(el.getBoundingClientRect());
       }
       for (const child of buttons) {
+        // MARINARA FRAME: 상자가 없는(숨은 패널 안) 버튼은 런처일 수 없다. 스타일 계산 전에 거른다(숨은 요소의 스타일 계산은 비싸다).
+        if (!child.getClientRects().length) continue;
         const cs = getComputedStyle(child);
         if (!hostFloats && cs.position !== "fixed" && cs.position !== "absolute") continue;
         if (cs.display === "none" || cs.visibility === "hidden") continue;
@@ -5419,19 +5421,30 @@ listen(doc, "click", (event) => {
   // 주어진 id/클래스 토큰을 꾸미는 규칙을 찾아 소유 확장 id를 알아낸다.
   // 확장이 삭제/비활성화되면 그 스타일시트 링크가 페이지에서 제거되므로,
   // 어떤 시트에서도 흔적이 없으면 소유 확장이 사라졌다고 판단할 수 있다.
+  // MARINARA FRAME: 시트마다 규칙의 셀렉터를 한 줄씩 이은 글자를 기억해 둔다. 예전에는 부를 때마다 모든 확장 시트의
+  // 규칙 수천 개(FRAME 시트만 1300개+)를 하나씩 꺼내(selectorText) 토큰 40개와 비교해서, 스캔 한 번이 0.4초까지 걸렸다.
+  // 이은 글자 안에서 찾는 것은 규칙 하나하나에서 찾는 것과 결과가 같다(토큰에 줄바꿈이 없으므로).
+  const sheetSelCache = new WeakMap(); // CSSStyleSheet -> { count, text }
+  function sheetSelectors(sheet) {
+    let rules;
+    try { rules = sheet.cssRules; } catch { return ""; }
+    const cached = sheetSelCache.get(sheet);
+    if (cached && cached.count === rules.length) return cached.text;
+    const parts = [];
+    for (const rule of rules) if (rule.selectorText) parts.push(rule.selectorText);
+    const text = parts.join("\n");
+    sheetSelCache.set(sheet, { count: rules.length, text });
+    return text;
+  }
   function ownerExtIdForTokens(tokens) {
     if (!tokens || !tokens.length) return "";
     for (const sheet of document.styleSheets) {
       const m = (sheet.href || "").match(/\/api\/personal-extensions\/([^/]+)\/page-style\.css/);
       if (!m) continue;
-      let rules;
-      try { rules = sheet.cssRules; } catch { continue; }
-      for (const rule of rules) {
-        const sel = rule.selectorText || "";
-        if (!sel) continue;
-        for (const t of tokens) {
-          if (sel.includes(t)) return decodeURIComponent(m[1]);
-        }
+      const sel = sheetSelectors(sheet);
+      if (!sel) continue;
+      for (const t of tokens) {
+        if (sel.includes(t)) return decodeURIComponent(m[1]);
       }
     }
     return "";
@@ -5467,6 +5480,9 @@ listen(doc, "click", (event) => {
       const text = (el.textContent || "").trim();
       if (!/^\d{1,3}$/.test(text)) continue;
       if (el.hidden) continue;
+      // MARINARA FRAME: 닫혀 있는 패널(display:none) 안의 숫자는 배지가 아니다. 그런 요소의 스타일 계산은 매번 새로 해야 해서
+      // 숫자가 많은 확장 화면(익명 커뮤니티 등)을 품은 아이콘이면 스캔 한 번이 수백 ms가 됐다. 상자가 없으면 바로 건너뛴다.
+      if (!el.getClientRects().length) continue;
       let cs;
       try { cs = getComputedStyle(el); } catch { continue; }
       if (cs.display === "none") continue;
