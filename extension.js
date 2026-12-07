@@ -780,9 +780,12 @@ const shown = (el) => {
   return box.width > 0 && box.height > 0;
 };
 
+// 화면 판단은 화면이 바뀔 때마다 하므로 배치 계산(getBoundingClientRect) 없이 한다. 이 페이지는 배치 계산 한 번이 0.2~0.5초라,
+// 그 시간만큼 마리나라 원래 홈이 보였다가 FRAME 홈으로 바뀌었다. checkVisibility는 스타일만 본다.
+const visible = (el) => !!el && (typeof el.checkVisibility === "function" ? el.checkVisibility() : shown(el));
 function currentScreen() {
-  if (shown(doc.querySelector('[data-component="HomeBrowserHub"]'))) return "home";
-  if ([...doc.querySelectorAll('[data-component^="ChatArea"]')].some(shown)) return "chat";
+  if (visible(doc.querySelector('[data-component="HomeBrowserHub"]'))) return "home";
+  if ([...doc.querySelectorAll('[data-component^="ChatArea"]')].some(visible)) return "chat";
   return "other";
 }
 
@@ -923,10 +926,21 @@ if (canHighlight)
 
 // ── Start ──
 
+const SCREEN_ROOTS = '[data-component="HomeBrowserHub"], [data-component^="ChatArea"]';
+
 cleanups.push(
   bodyHub.subscribe(
     (records) => {
       let onlyText = false;
+      for (const record of records) {
+        // 마리나라 홈이나 대화방이 새로 생긴 순간에는 기다리지 않고 바로(그림이 그려지기 전에) FRAME 화면으로 바꾼다.
+        for (const node of record.addedNodes) {
+          if (node instanceof Element && !node.closest("#mf-root, .mf-home") && (node.matches(SCREEN_ROOTS) || node.querySelector(SCREEN_ROOTS))) {
+            refresh();
+            return;
+          }
+        }
+      }
       for (const record of records) {
         const target = record.target instanceof Element ? record.target : record.target.parentElement;
         if (target?.closest("#mf-root, .mf-home")) continue;
@@ -1811,6 +1825,9 @@ function refreshShelf() {
 cleanups.push(
   bodyHub.subscribe(
     (records) => {
+      // 새 목록이 생기면 책장 배치는 기다리지 않고 바로(그림 그리기 전에) 건다. 이미 건 목록은 건너뛰므로 가볍다.
+      // (예전엔 0.12초 뒤에 걸어서 서재를 열 때 마리나라 원래 목록이 잠깐 보였다.)
+      layoutShelves();
       if (shelfQueued) return;
       for (const record of records) {
         const target = record.target instanceof Element ? record.target : record.target.parentElement;
