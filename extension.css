@@ -417,7 +417,8 @@ background: var(--mf-page) !important;
 display: none !important;
 }
 }
-:root[data-mf="on"]:has([data-component="RightPanelDesktopSlot"][aria-hidden="false"], [data-component="SidebarSlot"][aria-hidden="false"] [data-component="RightPanelDesktop"][aria-hidden="false"], [data-component="RightPanelMobile"]) .mari-window-bubble:not([data-chat-widget-preview] *) {
+/* 표시는 테마 JS(refresh)가 붙인다. :root:has(…)는 문서 전체를 자꾸 다시 훑게 해서 느려 바꿨다. */
+:root[data-mf="on"][data-mf-overpanel] .mari-window-bubble:not([data-chat-widget-preview] *) {
 visibility: hidden !important;
 }
 :root[data-mf="on"] [data-component="HomeBrowserHub"]:has(> .mf-home) {
@@ -1313,6 +1314,11 @@ flex-wrap: wrap !important;
 align-content: flex-start;
 align-items: center;
 gap: 12px 6px !important;
+}
+/* 프리셋 패널(프롬프트·정규식·기능 탭)은 도구줄을 display: contents 상자에 넣어서, 위 줄바꿈 배치가 먹지 않고
+   바깥 세로 flex를 따른다. 그러면 검색 줄의 flex-basis 220px가 '높이'가 되어 빈 줄과 엇나간 아이콘이 생긴다. 진짜 flex 상자로 만든다. */
+:root[data-mf="on"] [data-component="RightPanel"] div.contents:has(> .flex.gap-2 > .mari-panel-gradient-button) {
+display: flex !important;
 }
 :root[data-mf="on"] [data-component="RightPanel"] div:has(> .flex.gap-2 > .mari-panel-gradient-button) > * {
 min-width: 0;
