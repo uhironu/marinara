@@ -5809,7 +5809,7 @@ listen(doc, "click", (event) => {
       const had = proxies.has(rule.selector);
       const proxy = ensureProxy(rule);
       if (!had) layoutDirty = true;
-      const live = findLiveRuleEl(rule.selector);
+      const live = timed("찾기 " + rule.selector.slice(0, 40), document.body, () => findLiveRuleEl(rule.selector));
       if (proxy.live !== live) markDirty();
       proxy.live = live;
       if (live) proxy.lastLiveEl = live;
@@ -5819,7 +5819,7 @@ listen(doc, "click", (event) => {
       const now = Date.now();
       let sheetOwner = proxy.sheetOwner || "";
       if (live !== proxy.ownerCheckedEl || now - (proxy.ownerCheckedAt || 0) >= OWNER_MS) {
-        sheetOwner = live ? ownerExtIdFor(live) : ownerExtIdForTokens(tokens);
+        sheetOwner = live ? timed("주인 확장 찾기", live, () => ownerExtIdFor(live)) : ownerExtIdForTokens(tokens);
         proxy.sheetOwner = sheetOwner;
         proxy.ownerCheckedEl = live;
         proxy.ownerCheckedAt = now;
@@ -5851,7 +5851,7 @@ listen(doc, "click", (event) => {
             void saveState();
           }
         }
-        if (alarmPass) setCellAlarm(proxy, alarmCountOf(live));
+        if (alarmPass) setCellAlarm(proxy, timed("알람 세기", live, () => alarmCountOf(live)));
       } else {
         setCellAlarm(proxy, 0);
       }
@@ -5926,8 +5926,27 @@ listen(doc, "click", (event) => {
   function wakeNow() { wake(0, 0); }
 
   // ---------- 주기 스캔 ----------
+  // MARINARA FRAME: 느려짐 진단(localStorage mf-perf=1)이 켜져 있으면 스캔의 단계별 시간과, 오래 걸린 요소를 콘솔에 남긴다.
+  const perfOn = (() => { try { return localStorage.getItem("mf-perf") === "1"; } catch { return false; } })();
+  let lapAt = 0, laps = null;
+  function lap(name) {
+    if (!laps) return;
+    const t = performance.now();
+    const ms = Math.round(t - lapAt);
+    if (ms >= 5) laps.push(`${name} ${ms}ms`);
+    lapAt = t;
+  }
+  function timed(name, el, fn) {
+    if (!laps) return fn();
+    const t = performance.now();
+    const out = fn();
+    const ms = Math.round(performance.now() - t);
+    if (ms >= 10) laps.push(`  └ ${name} ${ms}ms ← ${signatureOf(el).slice(0, 60)}`);
+    return out;
+  }
   function scan() {
-    const t0 = debugStats ? performance.now() : 0;
+    const t0 = debugStats || perfOn ? performance.now() : 0;
+    if (perfOn) { laps = []; lapAt = t0; }
     try {
       const now = Date.now();
       lastScanAt = now;
@@ -5936,6 +5955,7 @@ listen(doc, "click", (event) => {
 
       ensureAnchors();
       void refreshEnabledExts(false);
+      lap("앵커");
 
       // 소유 확장이 비활성화되어 사라진 자동 항목 정리
       for (const [el, entry] of Array.from(entries.entries())) {
@@ -5948,6 +5968,7 @@ listen(doc, "click", (event) => {
       }
 
       syncProxies();
+      lap("직접 담은 아이콘");
 
       // 직접 담은 아이콘과 같은 요소가 자동으로도 담겨 있으면 자동 쪽을 내려놓는다(예전 판에서 생긴 중복 정리 포함)
       let droppedDuplicate = false;
@@ -5960,7 +5981,7 @@ listen(doc, "click", (event) => {
         for (const el of Array.from(document.body.children)) {
           if (entries.has(el)) continue;
           if (coveredByRule(el)) { pendingSince.delete(el); continue; } // 직접 담은 아이콘이 이미 맡고 있다
-          if (!isAutoCandidate(el)) { pendingSince.delete(el); continue; }
+          if (!timed("후보 검사", el, () => isAutoCandidate(el))) { pendingSince.delete(el); continue; }
           const first = pendingSince.get(el);
           if (!first) { pendingSince.set(el, now); markDirty(); continue; } // 후보가 생겼으니 활동 간격 유지
           if (now - first >= PENDING_MS) collectAuto(el);
@@ -5969,6 +5990,7 @@ listen(doc, "click", (event) => {
           if (!el.isConnected) pendingSince.delete(el);
         }
       }
+      lap("자동 수집");
 
       for (const entry of entries.values()) {
         if (entry.el.isConnected) {
@@ -5977,8 +5999,9 @@ listen(doc, "click", (event) => {
           setHidden(entry.hideEl, true);
           watchShadow(entry.el);
         }
-        if (alarmPass) setCellAlarm(entry, alarmCountOf(entry.el));
+        if (alarmPass) setCellAlarm(entry, timed("알람 세기", entry.el, () => alarmCountOf(entry.el)));
       }
+      lap("담긴 아이콘·알람");
       updateBadges();
     } catch (err) {
       console.warn("[확장 서랍] scan error:", err);
@@ -5986,6 +6009,14 @@ listen(doc, "click", (event) => {
       if (scanDirty) { quietScans = 0; scanDelay = SCAN_MS; }
       else if (++quietScans >= QUIET_STEPS) { quietScans = 0; scanDelay = Math.min(SCAN_MAX_MS, scanDelay * 2); }
       scanDirty = false;
+      if (laps) {
+        const total = Math.round(performance.now() - t0);
+        if (total >= 50) {
+          window.__exdScanPhases = { at: new Date().toLocaleTimeString("ko-KR"), total, laps };
+          console.warn(`[MF perf] 확장 서랍 스캔 ${total}ms\n` + laps.join("\n"));
+        }
+        laps = null;
+      }
       if (debugStats) {
         const s = (window.__exdScanStats ||= { count: 0, totalMs: 0, maxMs: 0 });
         const dt = performance.now() - t0;
