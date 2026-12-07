@@ -7095,3 +7095,7 @@ mask: var(--mf-ic) center / contain no-repeat;
 :root[data-mf="on"] [data-component="RightPanel"] div > .flex.gap-2 > button[aria-pressed] {
 --mf-ic: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M20 6 9 17l-5-5'/%3E%3C/svg%3E");
 }
+
+/* 모바일 ☰ 메뉴의 첫 줄(마리나라 채팅 목록)을 PC 색인처럼 「대화」로 보이게 한다. 글자만 CSS로 바꿔서 화면을 살피는 코드가 따로 돌지 않는다. */
+:root[data-mf="on"] [data-component="TopbarMoreMenu"] [data-topbar-panel="chats"] > span.flex-1 { font-size: 0; }
+:root[data-mf="on"] [data-component="TopbarMoreMenu"] [data-topbar-panel="chats"] > span.flex-1::after { content: "대화"; font-size: 0.875rem; }
