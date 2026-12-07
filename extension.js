@@ -130,9 +130,9 @@ try {
       for (const entry of list.getEntries()) {
         if (entry.duration < 100) continue;
         const scripts = (entry.scripts || [])
-          .map((item) => `${item.sourceURL || item.invoker || "?"}${item.sourceFunctionName ? ` ${item.sourceFunctionName}()` : ""} ${Math.round(item.duration)}ms`)
+          .map((item) => `${item.sourceURL || item.invoker || "?"}${item.sourceFunctionName ? ` ${item.sourceFunctionName}()` : ""} ${Math.round(item.duration)}ms${item.forcedStyleAndLayoutDuration >= 5 ? ` (강제 계산 ${Math.round(item.forcedStyleAndLayoutDuration)}ms)` : ""}`)
           .slice(0, 5);
-        const record = { at: new Date().toLocaleTimeString("ko-KR"), ms: Math.round(entry.duration), layoutMs: Math.round(entry.forcedStyleAndLayoutDuration || 0), scripts };
+        const record = { at: new Date().toLocaleTimeString("ko-KR"), ms: Math.round(entry.duration), layoutMs: Math.round((entry.scripts || []).reduce((sum, item) => sum + (item.forcedStyleAndLayoutDuration || 0), 0)), scripts }; // 강제 계산 시간은 스크립트마다 따로 적혀 있다
         window.__mfPerf.push(record);
         if (window.__mfPerf.length > 60) window.__mfPerf.shift();
         console.warn("[MF perf]", `${record.ms}ms (강제 계산 ${record.layoutMs}ms)`, scripts);
@@ -5906,12 +5906,25 @@ listen(doc, "click", (event) => {
   function markDirty() { scanDirty = true; }
   // 인앱 브라우저처럼 document.hidden이 항상 true인 환경에서 테스트할 때는 localStorage exd-always-scan=1
   function alwaysScan() { try { return localStorage.getItem("exd-always-scan") === "1"; } catch { return false; } }
+  let scanSeq = 0; // 예약을 새로 하거나 정리하면 늘어나서, 그림 그리기를 기다리던 지난 예약은 돌지 않는다
   function scheduleScan(delay) {
     clearTimeout(scanTimer);
     scanTimer = null;
+    scanSeq++;
     if (document.hidden && !alwaysScan()) return; // visibilitychange에서 다시 깨운다
     scanDueAt = Date.now() + delay;
-    scanTimer = setTimeout(scan, delay);
+    const seq = scanSeq;
+    scanTimer = setTimeout(() => scanAfterPaint(seq), delay);
+  }
+  // MARINARA FRAME: 스캔은 요소의 위치·크기·스타일을 많이 읽는다(offsetParent, getBoundingClientRect, getComputedStyle).
+  // 화면이 바뀌어 배치 계산이 밀려 있을 때 읽으면, 그 자리에서 문서 전체 배치를 다시 계산하느라 한 번에 0.5초씩 걸렸다
+  // (진단: 「앵커」 단계 약 500ms). 화면을 한 번 그린 직후에 돌리면 배치가 이미 끝나 있어서 읽기가 거의 공짜다.
+  function scanAfterPaint(seq) {
+    if (typeof requestAnimationFrame !== "function") { scan(); return; }
+    requestAnimationFrame(() => {
+      if (seq !== scanSeq) return;
+      scanTimer = setTimeout(() => { if (seq === scanSeq) scan(); }, 0);
+    });
   }
   // 화면 변화 신호용. 스트리밍처럼 변화가 쉴 새 없이 올 때도 스캔은 SCAN_MS(1.2초)에 한 번을 넘지 않는다.
   function wake(delay = 300, minGap = SCAN_MS) {
@@ -6542,6 +6555,7 @@ listen(doc, "click", (event) => {
     stopPickMode();
     clearTimeout(scanTimer);
     scanTimer = null;
+    scanSeq++;
     bodyObserver?.disconnect();
     bodyUnsub?.();
     bodyUnsub = null;
