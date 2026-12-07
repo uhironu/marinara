@@ -203,7 +203,7 @@ const save = (patch) => {
 
 root.dataset.mf = "on";
 cleanups.push(() => {
-  for (const key of ["mf", "mfScreen", "mfPalette"]) delete root.dataset[key];
+  for (const key of ["mf", "mfScreen", "mfPalette", "mfOverpanel"]) delete root.dataset[key];
   root.style.removeProperty("--mf-user-accent");
 });
 
@@ -834,6 +834,9 @@ function refresh() {
     engine("closeRightPanel")?.();
   }
   closePanelForCenter();
+  // 패널이 화면을 덮는 동안 떠 있는 창 버튼을 숨기는 표시. 예전에는 CSS의 :root:has(…)로 했는데, 그건 문서 어디서든
+  // 아이콘(aria-hidden)이 하나 생길 때마다 문서 전체를 다시 훑게 만들어서 창을 열고 설정을 바꿀 때 느려졌다.
+  root.toggleAttribute("data-mf-overpanel", panelOverlayOpen() || !!doc.querySelector('[data-component="RightPanelMobile"]'));
   if (root.dataset.mfScreen !== screen) root.dataset.mfScreen = screen;
   if (screen === "home") mountHome();
   if (screen === "chat") mountChatHead();
@@ -2054,6 +2057,7 @@ taskbar.insertBefore(bell, taskClock);
 tbStatus.addEventListener("click", () => openStatusSlip(tbStatus));
 
 let mePersona = null;
+let meShownKey = "";
 async function renderMe() {
   const state = readUI();
   const status = statusOf(state.userStatusManual);
@@ -2062,6 +2066,10 @@ async function renderMe() {
   const lastUsed = recentChats().find((chat) => chat.personaId)?.personaId;
   mePersona = list.find((item) => item.isActive) ?? list.find((item) => item.id === lastUsed) ?? mePersona;
   const name = mePersona?.name || "";
+  // 화면이 바뀔 때마다 불리므로, 보이는 내용이 그대로면 그림(img)과 글을 새로 만들지 않는다. (새로 만들면 다른 감시자들이 또 깨어난다)
+  const meKey = [name, mePersona?.avatarPath || "", status.color, status.label, activity].join("\u0001");
+  if (meKey === meShownKey) return;
+  meShownKey = meKey;
   meGreet.replaceChildren(name ? `어서 와요, ${name}.` : "어서 와요.", h("br"), "오늘은 어떤 이야기를 펼칠까요?");
   meName.textContent = name || "페르소나 고르기";
   meAvatar.replaceChildren(mePersona?.avatarPath ? h("img", { src: mePersona.avatarPath, alt: "" }) : glyph(18));
@@ -4519,9 +4527,17 @@ function releaseCs() {
   cs.win = null;
 }
 
+let csRetry = 0;
 function enhanceChatSettings() {
-  const win = csWindow();
+  const present = doc.querySelector('[data-window="chat-settings"]');
+  watchCsWindow(present instanceof HTMLElement ? present : null);
+  const win = present ? csWindow() : null;
   if (!win) {
+    // 창은 있는데 아직 보이지 않는(막 나타나는 중인) 경우: 창 감시자가 못 잡는 변화일 수도 있으니 잠깐 뒤에 몇 번만 다시 본다.
+    if (present instanceof HTMLElement && !present.hidden && csRetry < 6) {
+      csRetry += 1;
+      marinara.setTimeout(enhanceChatSettings, 80);
+    }
     if (cs.win && !cs.win.isConnected) releaseCs();
     else if (cs.win) {
       // Closed: start from the list next time it opens.
@@ -4531,6 +4547,7 @@ function enhanceChatSettings() {
     }
     return;
   }
+  csRetry = 0;
   const body = win.querySelector(".mari-window__body");
   const list = csList(win);
   if (!body || !list) return;
@@ -4546,7 +4563,8 @@ function enhanceChatSettings() {
   }
   if (csNav.parentElement !== body) body.prepend(csNav);
   const chat = chats.find((item) => item.id === readOpenChatId());
-  csTitle.textContent = chat ? [charLabel(chat), chatName(chat)].filter(Boolean).join(" · ") : "";
+  const title = chat ? [charLabel(chat), chatName(chat)].filter(Boolean).join(" · ") : "";
+  if (csTitle.textContent !== title) csTitle.textContent = title; // 같은 글자를 다시 넣어도 DOM 변화로 잡혀 다른 감시자들이 깨어난다
   // A section Marinara opened by itself (a link inside the app) becomes the page.
   if (!fresh) {
     const opened = csSections(win).filter(csOpenState);
@@ -4562,35 +4580,63 @@ function enhanceChatSettings() {
   renderCsIndex(win);
 }
 
+// 감시는 둘로 나눈다. (예전에는 body 전체의 style 변화까지 따로 감시해서, 창과 상관없는 애니메이션·답장 글자마다 깨어났다.)
+//  1) 공용 감시자(bodyHub)의 childList: 채팅 설정창이 새로 생기거나 사라질 때만 본다. 창이 막 생긴 순간에는 기다리지 않고
+//     바로(그림이 그려지기 전에) 목록 화면으로 바꿔서, 마리나라 원래 목록이 잠깐 보였다가 바뀌는 깜빡임과 지연을 없앤다.
+//  2) 창 하나에만 붙는 감시자: 창 안의 섹션 열림/닫힘(aria-expanded)과 창 자체의 숨김·모양 변화만 본다.
 let csQueued = false;
-observe(
-  doc.body,
-  (records) => {
-    if (csQueued) return;
-    // 화면 어디서나 style이 바뀌는데(애니메이션·스크롤 위치 등), 채팅 설정창과 상관없는 변화는 건너뛴다.
-    // 창이 없을 때는 새로 생기는 경우(childList)만, 있을 때는 창과 열기 버튼 안의 변화만 본다.
-    const hasWin = !!cs.win?.isConnected || !!doc.querySelector('[data-window="chat-settings"]');
+// 섹션 열림/닫힘·창 자체 변화는 바로(16ms), 창 안 내용이 바뀌는 것(입력·목록 갱신)은 조금 모아서(120ms) 본다.
+function queueCs(delay) {
+  if (csQueued) return;
+  csQueued = true;
+  marinara.setTimeout(() => {
+    csQueued = false;
+    enhanceChatSettings();
+  }, delay);
+}
+let csWatchWin = null;
+let csWatcher = null;
+function watchCsWindow(win) {
+  if (csWatchWin === win) return;
+  csWatcher?.disconnect();
+  csWatcher = null;
+  csWatchWin = win;
+  csRetry = 0;
+  if (!win) return;
+  csWatcher = new MutationObserver((records) => {
     for (const record of records) {
       const target = record.target instanceof Element ? record.target : record.target.parentElement;
-      if (target?.closest(".mf-cs, .mf-home, #mf-root")) continue;
-      if (record.type === "attributes") {
-        if (!hasWin || !target?.closest('[data-window="chat-settings"], [data-chat-settings-button]')) continue;
-      } else if (!hasWin) {
-        let appears = false;
-        for (const node of record.addedNodes) {
-          if (node instanceof Element && (node.matches('[data-window="chat-settings"]') || node.querySelector('[data-window="chat-settings"]'))) appears = true;
-        }
-        if (!appears) continue;
-      }
-      csQueued = true;
-      marinara.setTimeout(() => {
-        csQueued = false;
-        enhanceChatSettings();
-      }, 120);
+      if (target?.closest(".mf-cs")) continue;
+      // 창을 끌어 옮길 때처럼 창 안쪽 요소의 style/class만 바뀌는 건 상관없다. 창 자체의 변화(열림·숨김 애니메이션)만 본다.
+      if (record.type === "attributes" && record.attributeName !== "aria-expanded" && target !== win) continue;
+      queueCs(record.type === "attributes" ? 16 : 120);
       return;
     }
-  },
-  { childList: true, subtree: true, attributes: true, attributeFilter: ["aria-expanded", "data-open", "style", "hidden"] },
+  });
+  csWatcher.observe(win, { childList: true, subtree: true, attributes: true, attributeFilter: ["aria-expanded", "hidden", "style", "class"] });
+}
+cleanups.push(() => watchCsWindow(null));
+const CS_WIN = '[data-window="chat-settings"]';
+cleanups.push(
+  bodyHub.subscribe(
+    (records) => {
+      const known = csWatchWin;
+      if (known && !known.isConnected) {
+        enhanceChatSettings();
+        return;
+      }
+      for (const record of records) {
+        for (const node of record.addedNodes) {
+          if (!(node instanceof Element) || node.closest(".mf-cs, .mf-home, #mf-root")) continue;
+          if (node.matches(CS_WIN) || node.querySelector(CS_WIN)) {
+            enhanceChatSettings();
+            return;
+          }
+        }
+      }
+    },
+    { childList: true, ignoreMessages: true },
+  ),
 );
 enhanceChatSettings();
 
