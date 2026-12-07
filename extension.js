@@ -6041,11 +6041,21 @@ listen(doc, "click", (event) => {
 
   // ---------- 앵커 (상단 바 버튼 / 플로팅 버튼) ----------
   // 채팅방 툴바의 ⋯(더 보기) 버튼: 모바일 확장이 채팅방에서 상단 바를 숨길 때의 대체 자리
+  // MARINARA FRAME: 「offsetParent !== null」과 같은 뜻을 배치 계산 없이 판단한다.
+  // offsetParent는 읽을 때마다 문서 전체 배치를 끝내야 해서 이 화면에서 한 번에 0.2~0.5초가 걸렸다(진단 「앵커」 단계, 거의 전부 강제 계산).
+  // checkVisibility는 스타일만 보면 되고, offsetParent는 position: fixed 요소에서 늘 null이므로 그것도 똑같이 따른다.
+  function laidOut(el) {
+    if (!el || !el.isConnected) return false;
+    if (typeof el.checkVisibility !== "function") return el.offsetParent !== null;
+    if (!el.checkVisibility()) return false;
+    try { return getComputedStyle(el).position !== "fixed"; } catch { return el.offsetParent !== null; }
+  }
+
   function findChatMoreButton() {
     let candidates = [];
     try { candidates = Array.from(document.querySelectorAll('button[aria-haspopup="menu"]')); } catch { return null; }
     for (const btn of candidates) {
-      if (isOurs(btn) || btn.offsetParent === null) continue;
+      if (isOurs(btn) || !laidOut(btn)) continue;
       if (btn.querySelector("svg.lucide-ellipsis, svg.lucide-more-horizontal") || btn.getAttribute("aria-label") === "More options") return btn;
     }
     return null;
@@ -6074,7 +6084,7 @@ listen(doc, "click", (event) => {
       }
       // PC 환경(MARINARA FRAME 하단 작업표시줄 표시 중)에서는 알림 종(.mf-bell) 바로 옆에 배치한다
       const mfTaskbar = document.querySelector(".mf-taskbar");
-      const mfTaskbarVisible = !!(mfTaskbar?.isConnected && mfTaskbar.offsetParent !== null);
+      const mfTaskbarVisible = !!(mfTaskbar?.isConnected && laidOut(mfTaskbar));
       if (mfTaskbarVisible) {
         const nextClass = "exd-topbar-btn is-mf-taskbar";
         if (topbarBtn.className !== nextClass) { topbarBtn.className = nextClass; markDirty(); }
@@ -6089,10 +6099,10 @@ listen(doc, "click", (event) => {
         const mobileChevron = document.getElementById("marinara-mobile-actions-button");
         // 기본: 메인 컨트롤(채팅·홈 버튼 그룹) 끝에 넣는다; 없으면 오른쪽 패널 메뉴로 폴백
         const nav = document.querySelector(".mari-topbar-left-controls") || document.querySelector('nav[data-tour="panel-buttons"]');
-        const mobileDock = !!(mobileChevron?.isConnected && mobileChevron.offsetParent !== null);
+        const mobileDock = !!(mobileChevron?.isConnected && laidOut(mobileChevron));
         // 상단 바 자체가 숨겨진 경우(모바일 확장의 채팅방 전체화면): 채팅 툴바의 ⋯ 왼쪽에 둔다
         const header = document.querySelector('header[data-component="TopBar"]');
-        const topbarVisible = !!header && header.offsetParent !== null;
+        const topbarVisible = !!header && laidOut(header);
         const chatMore = topbarVisible ? null : findChatMoreButton();
         // 버튼 클래스는 한 곳에서 조립한다. ⋯ 옆에 설 때는 ⋯의 네이티브 클래스(배경·테두리·크기)를
         // 그대로 빌려 어떤 테마에서도 같은 모양이 되게 하고, 그 외엔 서랍 기본 스타일만 쓴다.
@@ -6139,14 +6149,19 @@ listen(doc, "click", (event) => {
     return "bottom";
   }
 
+  // MARINARA FRAME: 스캔마다 불리므로, 위치·화면 크기·붙은 쪽이 그대로면 크기를 다시 재지(offsetWidth = 강제 배치 계산) 않는다.
+  let fabPlacedKey = "";
   function positionFab() {
     if (!fab) return;
     const dock = dockSide();
+    const placeKey = [state.floatPos.x, state.floatPos.y, window.innerWidth, window.innerHeight, dock, fab.style.display].join("|");
+    if (placeKey === fabPlacedKey && fab.style.left) return;
     for (const side of ["left", "right", "top", "bottom"]) {
       fab.classList.toggle("exd-dock-" + side, dock === side);
     }
     const w = fab.offsetWidth || 46;
     const h = fab.offsetHeight || 46;
+    fabPlacedKey = w && h ? placeKey : "";
     const px = state.floatPos.x * window.innerWidth;
     const py = state.floatPos.y * window.innerHeight;
     let left, top;
