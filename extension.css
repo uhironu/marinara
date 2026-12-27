@@ -6466,6 +6466,33 @@ display: none;
   letter-spacing: 0.14em;
   color: var(--mf-ink-3);
 }
+/* 기본 ↔ 템플릿 · 스티커 전환 (두 창에서 같이 씀) */
+:root[data-mf="on"] .bs-mode {
+  display: inline-flex;
+  flex: none;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--mf-line);
+  border-radius: var(--mf-pill);
+  background: var(--mf-chip);
+}
+:root[data-mf="on"] .bs-mode-btn {
+  padding: 5px 12px;
+  border: 0;
+  border-radius: var(--mf-pill);
+  background: transparent;
+  color: var(--mf-ink-3);
+  font: 600 12.5px/1.2 var(--mf-font);
+  white-space: nowrap;
+  cursor: pointer;
+}
+:root[data-mf="on"] .bs-mode-btn[aria-pressed="true"] {
+  background: var(--mf-accent);
+  color: #ffffff;
+}
+:root[data-mf="on"] .bs-header .bs-mode {
+  margin: 0 auto 0 1rem;
+}
 :root[data-mf="on"] .bs-icon-btn {
   border: none;
   background: transparent;
@@ -6911,6 +6938,9 @@ display: none;
 
 /* 모바일 · 좁은 화면 */
 @media (max-width: 760px) {
+  :root[data-mf="on"] .bs-subtitle {
+    display: none;
+  }
   :root[data-mf="on"] .bs-overlay {
     padding: 0.6rem;
   }
