@@ -190,7 +190,7 @@ if (INJECTED_CSS) {
 
 // ── Settings (one JSON object in extension storage) ──
 
-const DEFAULTS = { palette: "coral", art: null, cover: "", coverPos: { x: 50, y: 50, zoom: 1 }, note: "", seen: null };
+const DEFAULTS = { palette: "coral", art: null, cover: "", coverPos: { x: 50, y: 50, zoom: 1 }, note: "", seen: null, sparkle: true };
 let settings = { ...DEFAULTS };
 try {
   const saved = await marinara.storage.get();
@@ -453,6 +453,8 @@ listen(doc, "keydown", (event) => {
 
 const stockItem = (key) => ({ label: STOCK[key].label, run: () => openStock(key) });
 
+let applySparkle = null; // 「커서 반짝이」 구역이 채운다 (휴대폰·태블릿에서는 비어 있음)
+
 function openThemeSlip(opener) {
   openSlip(
     opener,
@@ -463,6 +465,8 @@ function openThemeSlip(opener) {
       "-",
       { label: "기본 색 (코랄)", hint: settings.palette === "coral" ? "사용 중" : "", run: () => { save({ palette: "coral" }); applyPalette(); } },
       { label: "내 테마 색 따르기", hint: settings.palette === "theme" ? "사용 중" : "", run: () => { save({ palette: "theme" }); applyPalette(); } },
+      applySparkle ? "-" : null,
+      applySparkle ? { label: "커서 반짝이", hint: settings.sparkle ? "켜짐" : "꺼짐", run: () => { save({ sparkle: !settings.sparkle }); applySparkle(); } } : null,
     ].filter(Boolean),
     opener.closest(".mf-tabs") ? "left" : "up",
   );
@@ -7379,6 +7383,260 @@ listen(doc, "click", (event) => {
   const boot = () => { void loadState().then(start); };
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", boot, { once: true });
   else boot();
+})();
+
+// ──────────────────────────────────────────────
+// 커서 반짝이 (「반짝 커서」 확장 v1.4.5 통합 모듈 · 색만 분홍으로, PC 전용)
+// ──────────────────────────────────────────────
+(() => {
+  "use strict";
+
+  // Do not run this extension on phones or tablets.
+  // userAgentData.mobile covers modern Chromium-based mobile browsers,
+  // the UA fallback covers common mobile browsers, and the MacIntel check
+  // catches iPadOS when it reports a desktop-style user agent.
+  const isMobileDevice =
+    navigator.userAgentData?.mobile === true ||
+    /Android|iPhone|iPad|iPod|Mobile|IEMobile|Opera Mini/i.test(navigator.userAgent || "") ||
+    (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+
+  if (isMobileDevice) {
+    return;
+  }
+
+  const ROOT_ID = "mf-cursor-sparkle";
+  const old = document.getElementById(ROOT_ID);
+  if (old) old.remove();
+
+  const canvas = document.createElement("canvas");
+  canvas.id = ROOT_ID;
+  canvas.setAttribute("aria-hidden", "true");
+  Object.assign(canvas.style, {
+    position: "fixed",
+    inset: "0",
+    width: "100vw",
+    height: "100vh",
+    zIndex: "2147483646",
+    pointerEvents: "none"
+  });
+
+  const ctx = canvas.getContext("2d", { alpha: true });
+  if (!ctx) return;
+
+  const COLORS = ["#ff9ec4", "#f77fb0", "#ffb8d2"];
+  const SYMBOLS = ["♥", "♡", "✦", "✧", "⋆", "•"];
+  const particles = [];
+  const MAX_PARTICLES = 130;
+
+  let dpr = 1;
+  let width = window.innerWidth;
+  let height = window.innerHeight;
+
+  let pointerX = Math.round(width * 0.5);
+  let pointerY = Math.round(height * 0.4);
+  let prevPointerX = pointerX;
+  let prevPointerY = pointerY;
+
+  let lastMoveSpawn = 0;
+  let lastIdleSpawn = 0;
+  let rafId = 0;
+  let lastFrame = performance.now();
+  let running = false;
+
+  const rand = (min, max) => min + Math.random() * (max - min);
+  const pick = (items) => items[(Math.random() * items.length) | 0];
+
+  function resize() {
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    width = window.innerWidth;
+    height = window.innerHeight;
+    canvas.width = Math.max(1, Math.round(width * dpr));
+    canvas.height = Math.max(1, Math.round(height * dpr));
+    canvas.style.width = `${width}px`;
+    canvas.style.height = `${height}px`;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+
+  function spawn(x, y, directionX = 0, directionY = 0, moving = false) {
+    if (particles.length >= MAX_PARTICLES) return;
+
+    const symbol = pick(SYMBOLS);
+    const dot = symbol === "•";
+
+    // Mixed fall modes:
+    // Some particles fall almost straight down.
+    // Others receive a gentle diagonal velocity from the moment they are created,
+    // so they travel naturally in a steady left/right diagonal instead of bending suddenly.
+    const diagonalFall = Math.random() >= 0.45;
+    const driftSign = diagonalFall ? (Math.random() < 0.5 ? -1 : 1) : 0;
+    const horizontalSpeed = diagonalFall ? rand(4.5, 12.0) * driftSign : rand(-0.35, 0.35);
+
+    // Spawn behind the cursor rather than directly on top of it.
+    // Normalize motion direction, then offset opposite that direction.
+    const mag = Math.hypot(directionX, directionY);
+    let nx = 0;
+    let ny = 0;
+
+    if (mag > 0.01) {
+      nx = directionX / mag;
+      ny = directionY / mag;
+    }
+
+    const trailDistance = moving ? rand(8, 16) : rand(8, 14);
+    const spawnX = x - nx * trailDistance + 6 + rand(-3, 3);
+    const spawnY = y - ny * trailDistance + rand(7, 13);
+
+    particles.push({
+      x: spawnX,
+      y: spawnY,
+
+      // Constant gentle horizontal speed creates a natural diagonal trajectory.
+      vx: horizontalSpeed,
+
+      // Vertical speed remains individually randomized.
+      vy: rand(10, 34),
+      gravity: rand(1.6, 3.8),
+
+      size: dot ? rand(2.6, 4.8) : rand(7.2, 10.8),
+      scale: rand(0.82, 1.12),
+      rotation: rand(-0.16, 0.16),
+
+      // Diagonal particles lean very slightly in their travel direction.
+      spin: diagonalFall ? driftSign * rand(0.01, 0.045) : rand(-0.01, 0.01),
+
+      color: pick(COLORS),
+      symbol,
+      age: 0,
+
+      // Much longer life.
+      life: rand(2.8, 5.2)
+    });
+  }
+
+  function onPointerMove(event) {
+    if (event.pointerType === "touch") return;
+
+    const newX = event.clientX;
+    const newY = event.clientY;
+    const dx = newX - pointerX;
+    const dy = newY - pointerY;
+
+    prevPointerX = pointerX;
+    prevPointerY = pointerY;
+    pointerX = newX;
+    pointerY = newY;
+
+    const now = performance.now();
+
+    // Still responsive while moving.
+    if (now - lastMoveSpawn < 110) return;
+    lastMoveSpawn = now;
+
+    spawn(pointerX, pointerY, dx, dy, true);
+
+    // Occasional second particle for a richer moving trail.
+    if (Math.random() < 0.08) {
+      spawn(pointerX, pointerY, dx, dy, true);
+    }
+  }
+
+  function drawParticle(p) {
+    const t = p.age / p.life;
+
+    // Keep the particle visible for most of its life, then fade gently.
+    let alpha;
+    if (t < 0.15) {
+      alpha = 0.95;
+    } else if (t < 0.72) {
+      alpha = 0.95 - (t - 0.15) * 0.18;
+    } else {
+      alpha = Math.max(0, 0.84 * (1 - (t - 0.72) / 0.28));
+    }
+
+    const scale = p.scale * (1 - t * 0.10);
+
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.translate(p.x, p.y);
+    ctx.rotate(p.rotation);
+    ctx.scale(scale, scale);
+
+    if (p.symbol === "•") {
+      ctx.fillStyle = p.color;
+      ctx.beginPath();
+      ctx.arc(0, 0, p.size * 0.45, 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+      ctx.fillStyle = p.color;
+      ctx.font = `700 ${p.size}px "Segoe UI Symbol","Apple Color Emoji",sans-serif`;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.shadowColor = "rgba(247,127,176,.35)";
+      ctx.shadowBlur = 3;
+      ctx.fillText(p.symbol, 0, 0);
+    }
+
+    ctx.restore();
+  }
+
+  function frame(now) {
+    if (!running) return;
+
+    const dt = Math.min(0.033, Math.max(0.001, (now - lastFrame) / 1000));
+    lastFrame = now;
+
+    // Faster idle generation: one particle roughly every 0.65–1.05 seconds.
+    if (now - lastIdleSpawn >= 650) {
+      lastIdleSpawn = now + rand(0, 400);
+      spawn(pointerX, pointerY, 0, 0, false);
+    }
+
+    ctx.clearRect(0, 0, width, height);
+
+    for (let i = particles.length - 1; i >= 0; i--) {
+      const p = particles[i];
+      p.age += dt;
+
+      if (p.age >= p.life) {
+        particles.splice(i, 1);
+        continue;
+      }
+
+      p.vy += p.gravity * dt;
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      p.rotation += p.spin * dt;
+
+      drawParticle(p);
+    }
+
+    rafId = requestAnimationFrame(frame);
+  }
+
+  // FRAME 추가: 「테마 꾸미기」에서 켜고 끌 수 있게 시작·정지를 나눴다
+  function start() {
+    if (running) return;
+    running = true;
+    document.body.appendChild(canvas);
+    resize();
+    window.addEventListener("resize", resize, { passive: true });
+    document.addEventListener("pointermove", onPointerMove, { capture: true, passive: true });
+    lastFrame = performance.now();
+    rafId = requestAnimationFrame(frame);
+  }
+
+  function stop() {
+    running = false;
+    cancelAnimationFrame(rafId);
+    window.removeEventListener("resize", resize);
+    document.removeEventListener("pointermove", onPointerMove, { capture: true });
+    particles.length = 0;
+    canvas.remove();
+  }
+
+  applySparkle = () => (settings.sparkle ? start() : stop());
+  applySparkle();
+  cleanups.push(stop);
 })();
 
 // ──────────────────────────────────────────────
