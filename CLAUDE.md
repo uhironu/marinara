@@ -8,6 +8,7 @@
   - API 영수증 · 크레딧(말랑 영수증·크레딧 확장, tlsiddl/mallang-receipt-credit) — `extension.js` 맨 끝 구역. FRAME 홈 안의 「API 영수증」 쪽(`.mf-rcv__body`)에 그린다. 스타일은 `extension.css`의 `API 영수증 · 크레딧` 구역.
   - 그 모듈 안 `FRAME 추가: 답장마다 영수증 버튼 + 이 대화에 쓴 금액`(cc*) 블록은 FRAME에서 새로 만든 부분이라 원본 재병합 시 옮겨 붙여야 한다.
   - 그림 프리셋(NAI 베이스 프롬프트·네거티브) — FRAME에서 만든 부분, `extension.js`의 「그림 프리셋」 구역. 마리나라의 이미지 스타일 프로필(id가 `mf-art-`로 시작)에 저장하고, 대화마다 `imageStyleProfileId`로 고른다.
+  - 커서 반짝이(「반짝 커서」 확장 v1.4.5) — `extension.js`의 「커서 반짝이」 구역. 색을 분홍으로 바꾸고, 「테마 꾸미기」에서 켜고 끄는 부분(`applySparkle`)을 FRAME에서 더했다. PC에서만 돈다.
 - 파일 구성 (레포 루트)
   - `manifest.json` — 확장 정보 (`runtime: client`, `full_page_access`)
   - `extension.js` — 본체 (매우 큼, 병합된 모듈들이 한 파일 안에 IIFE로 들어 있음)
