@@ -7159,3 +7159,48 @@ white-space: nowrap;
 :root[data-mf="on"] .mf-art-move__row .mf-btn {
 flex: none;
 }
+
+/* 연결 화면: 마리나라 원래 목록에 FRAME 색을 입힌다 (목록 · 편집 창 · 계정 추가 창이 모두 .mari-connection-scope 안에 있다). */
+:root[data-mf="on"] :is(.mari-connection-scope, [data-component="ConnectionEditorFloat"]) {
+--foreground: var(--mf-ink);
+--muted-foreground: var(--mf-ink-3);
+--sidebar: var(--mf-paper);
+--card: var(--mf-page);
+--background: var(--mf-page);
+--secondary: var(--mf-chip);
+--border: var(--mf-line);
+--primary: var(--mf-accent);
+--mari-connection-blue: var(--mf-accent);
+--mari-panel-gradient-start: var(--mf-accent);
+--mari-panel-gradient-end: var(--mf-accent);
+--mari-panel-gradient-text: #ffffff;
+--marinara-chat-chrome-accent: var(--mf-accent);
+--marinara-chat-chrome-panel-border: var(--mf-line);
+--marinara-chat-chrome-panel-divider: var(--mf-line);
+--marinara-chat-chrome-highlight-text: var(--mf-accent-deep);
+--marinara-chat-chrome-highlight-bg: var(--mf-accent-soft);
+--marinara-chat-chrome-highlight-bg-hover: var(--mf-accent-soft);
+--marinara-chat-chrome-focus-ring: var(--mf-accent-line);
+}
+:root[data-mf="on"] .mari-provider-icon {
+background: var(--mf-chip);
+color: var(--mf-ink-2);
+box-shadow: inset 0 0 0 1px var(--mf-line);
+}
+:root[data-mf="on"] .mari-connection-scope .mari-connection-card-head .mari-provider-icon {
+background: var(--mf-accent-soft);
+color: var(--mf-accent-deep);
+box-shadow: inset 0 0 0 1px var(--mf-accent-line);
+}
+:root[data-mf="on"] .mari-connection-scope .mari-connection-model-well {
+background: var(--mf-paper);
+}
+:root[data-mf="on"] [data-component="ConnectionEditorFloat"] > .mari-editor-shell {
+border-color: var(--mf-line-2);
+background: var(--mf-page);
+color: var(--mf-ink);
+}
+:root[data-mf="on"] .mari-connection-scope :is(.mari-chrome-sort-field, .mari-chrome-sort-icon, .mari-chrome-muted-badge) {
+border-color: var(--mf-line-2) !important;
+color: var(--mf-ink-2) !important;
+}
