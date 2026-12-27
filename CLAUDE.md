@@ -11,6 +11,8 @@
   - 대화 발췌(발췌 스튜디오 확장 v1.0.3) — `extension.js`의 「대화 발췌」 구역(API 영수증 바로 앞), 스타일은 `extension.css`의 「대화 발췌」 구역. 대화에서 글을 드래그하면 「발췌하기」 버튼이 뜬다.
   - 대화 발췌의 「템플릿 · 스티커」 창(발췌기 확장 v1.1.9, ai-frontend-ddini/balche) — `extension.js`의 「대화 발췌 · 템플릿 꾸미기」 구역. 처음 누를 때만 돌고, 스타일도 그 구역의 `DECO_CSS`에 있다. 설정은 확장 저장소의 `excerptDeco`에 넣는다.
 - `extension.css`는 마리나라 제한 때문에 **256KB(262,144바이트)를 넘으면 설치가 안 된다.** 큰 스타일은 위처럼 `extension.js` 안에 넣는다.
+  - 커서 반짝이(「반짝 커서」 확장 v1.4.5) — `extension.js`의 「커서 반짝이」 구역. 색을 분홍으로 바꾸고, 「테마 꾸미기」에서 켜고 끄는 부분(`applySparkle`)을 FRAME에서 더했다. PC에서만 돈다.
+  - 휴지통 — FRAME에서 만든 부분, `extension.js`의 「휴지통」 두 구역(처리·화면). `window.fetch`를 감싸 대화·사진 삭제 요청을 지운 표시로 바꾸고 목록 응답에서 뺀다. 대화는 `metadata.mfTrash`, 사진은 확장 저장소 `trashPics`, 메시지는 마리나라의 메시지 휴지통을 쓴다. 7일이 지나면 진짜 삭제 요청을 보낸다. 휴지통을 거치지 않으려면 `rawApi`를 쓴다.
 - 파일 구성 (레포 루트)
   - `manifest.json` — 확장 정보 (`runtime: client`, `full_page_access`)
   - `extension.js` — 본체 (매우 큼, 병합된 모듈들이 한 파일 안에 IIFE로 들어 있음)

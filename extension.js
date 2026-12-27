@@ -10,7 +10,8 @@
 // top-bar buttons or calling its own UI actions, and data is read through its API.
 // The only writes are the ones a person makes on purpose: user notes (hidden,
 // tagged lorebooks, see notes.js), lorebook-entry and preset-block switches and
-// the four preset sliders (books.js), status / one-line note (plat.js), and picture
+// the four preset sliders (books.js), status / one-line note (plat.js), the trash
+// (deletes are held for 7 days, see 「휴지통」), and picture
 // presets (image style profiles, a chat's choice, clearing a connection's base prompt).
 
 const doc = document;
@@ -189,7 +190,7 @@ if (INJECTED_CSS) {
 
 // ── Settings (one JSON object in extension storage) ──
 
-const DEFAULTS = { palette: "coral", art: null, cover: "", coverPos: { x: 50, y: 50, zoom: 1 }, note: "", seen: null };
+const DEFAULTS = { palette: "coral", art: null, cover: "", coverPos: { x: 50, y: 50, zoom: 1 }, note: "", seen: null, sparkle: true };
 let settings = { ...DEFAULTS };
 try {
   const saved = await marinara.storage.get();
@@ -450,9 +451,9 @@ listen(doc, "keydown", (event) => {
   if (event.key === "Escape" && slips.length) closeSlips();
 });
 
-// Lorebooks and presets open the theme's easy pages; their Marinara editors are one click away there.
-const EASY = { connections: () => openConnections() };
-const stockItem = (key) => ({ label: STOCK[key].label, run: () => (EASY[key] ? EASY[key]() : openStock(key)) });
+const stockItem = (key) => ({ label: STOCK[key].label, run: () => openStock(key) });
+
+let applySparkle = null; // 「커서 반짝이」 구역이 채운다 (휴대폰·태블릿에서는 비어 있음)
 
 function openThemeSlip(opener) {
   openSlip(
@@ -464,6 +465,8 @@ function openThemeSlip(opener) {
       "-",
       { label: "기본 색 (코랄)", hint: settings.palette === "coral" ? "사용 중" : "", run: () => { save({ palette: "coral" }); applyPalette(); } },
       { label: "내 테마 색 따르기", hint: settings.palette === "theme" ? "사용 중" : "", run: () => { save({ palette: "theme" }); applyPalette(); } },
+      applySparkle ? "-" : null,
+      applySparkle ? { label: "커서 반짝이", hint: settings.sparkle ? "켜짐" : "꺼짐", run: () => { save({ sparkle: !settings.sparkle }); applySparkle(); } } : null,
     ].filter(Boolean),
     opener.closest(".mf-tabs") ? "left" : "up",
   );
@@ -475,7 +478,7 @@ const TABS = [
   { id: "home", label: "홈", run: () => goHome() },
   { id: "chat", label: "대화", run: () => openChats() },
   { id: "library", label: "서재", slip: () => ["LIBRARY · 서재", LIBRARY.map(stockItem)] },
-  { id: "tools", label: "도구", slip: () => ["TOOLS · 도구", [...TOOLS.map(stockItem), "-", { label: "유저 노트", run: () => openNotes() }, { label: "그림 프리셋", run: () => openArt() }, { label: "API 영수증", run: () => openReceipt() }, { label: "테마 꾸미기", run: () => openThemeSlip(tabButtons.tools) }]] },
+  { id: "tools", label: "도구", slip: () => ["TOOLS · 도구", [...TOOLS.map(stockItem), "-", { label: "유저 노트", run: () => openNotes() }, { label: "그림 프리셋", run: () => openArt() }, { label: "API 영수증", run: () => openReceipt() }, { label: "휴지통", run: () => openTrash() }, { label: "테마 꾸미기", run: () => openThemeSlip(tabButtons.tools) }]] },
   { id: "settings", label: "설정", run: () => openStock("settings") },
 ];
 const tabButtons = {};
@@ -555,6 +558,7 @@ startButton.addEventListener("click", () =>
     { label: "유저 노트", run: () => openNotes() },
     { label: "그림 프리셋", run: () => openArt() },
     { label: "API 영수증", run: () => openReceipt() },
+    { label: "휴지통", run: () => openTrash() },
     { label: "테마 꾸미기", run: () => openThemeSlip(startButton) },
   ]),
 );
@@ -630,7 +634,7 @@ const home = h(
       recentList,
       chapter(2, "서재", () => openStock("characters")),
       chips(LIBRARY),
-      chapter(3, "도구", () => openConnections()),
+      chapter(3, "도구", () => openStock("connections")),
       chips([...TOOLS, "settings"]),
     ),
     h(
@@ -802,7 +806,7 @@ function activeTab(screen) {
   if (panel && TOOLS.includes(panel)) return "tools";
   if (panel === "settings") return "settings";
   if (screen === "chat" || (screen === "home" && root.dataset.mfView === "chats")) return "chat";
-  if (screen === "home" && ["notes", "connections", "art"].includes(root.dataset.mfView)) return "tools";
+  if (screen === "home" && ["notes", "art"].includes(root.dataset.mfView)) return "tools";
   if (screen === "home" && ["library", "lorebooks", "presets"].includes(root.dataset.mfView)) return "library";
   if (screen === "home") return "home";
   return null;
@@ -930,6 +934,363 @@ if (canHighlight)
     quoteSeen = [];
     CSS.highlights.delete("mf-quote");
   });
+
+// ── 휴지통: 지운 대화·사진·메시지를 7일 동안 두었다가 서버에서 완전히 지운다. ──
+// 대화와 사진은 마리나라에 「잠시 지우기」가 없어서, 삭제 요청을 가로채 지운 표시만 하고 목록에서 뺀다. 실제 삭제 요청은 7일 뒤에 보낸다.
+//  - 대화: 그 대화의 metadata.mfTrash에 표시한다. 메시지·사진·설정이 서버에 그대로 있으니 복구는 표시만 지우면 된다.
+//  - 사진: 확장 저장소의 trashPics에 적는다.
+//  - 메시지: 마리나라의 「메시지 휴지통」(30일)을 쓰고, 7일이 지난 것은 여기서 먼저 비운다. 비울 대화는 trashMsgs에 적는다.
+// 이 코드는 브라우저에서만 돌아서, 기간이 지난 것은 그 뒤에 마리나라를 처음 열 때(열려 있으면 한 시간마다) 지워진다.
+
+const TRASH_DAY = 86400000;
+const TRASH_KEEP = 7 * TRASH_DAY;
+const trash = {
+  on: true,
+  skew: 0, // 서버 시각 - 이 기기 시각. 기기 시계가 틀려도 너무 일찍 지우지 않게 서버 시각으로 센다.
+  chats: new Map(), // 휴지통에 있는 대화: id → 목록에서 받은 대화
+  pics: settings.trashPics ?? {},
+  msgs: settings.trashMsgs ?? {},
+  queue: Promise.resolve(),
+};
+const trashNow = () => Date.now() + trash.skew;
+const nativeFetch = window.fetch;
+
+/** 휴지통을 거치지 않고 서버에 바로 보내는 요청. */
+async function rawApi(path, method = "GET", body) {
+  const response = await nativeFetch.call(window, path, {
+    method,
+    cache: "no-store",
+    credentials: "same-origin",
+    headers: { "x-marinara-csrf": "1", ...(body ? { "content-type": "application/json" } : {}) },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const at = Date.parse(response.headers.get("date") ?? "");
+  if (at) trash.skew = Math.abs(at - Date.now()) > 5000 ? at - Date.now() : 0;
+  if (!response.ok) throw Object.assign(new Error(`${method} ${path} → ${response.status}`), { status: response.status });
+  return response.status === 204 ? null : response.json().catch(() => null);
+}
+
+const readMeta = (value) => {
+  if (typeof value !== "string") return value && typeof value === "object" ? value : {};
+  try {
+    return JSON.parse(value) ?? {};
+  } catch {
+    return {};
+  }
+};
+const trashMark = (chat) => (Number(readMeta(chat?.metadata).mfTrash?.at) > 0 ? readMeta(chat.metadata).mfTrash : null);
+const chatPath = (id) => `/api/chats/${encodeURIComponent(id)}`;
+
+/** 확장 저장소의 목록 하나(trashPics, trashMsgs)를 고친다. 다른 기기가 적은 것을 덮지 않게 서버 값을 다시 읽고 고친다. */
+function editTrashStore(key, change) {
+  const run = trash.queue.then(async () => {
+    const next = { ...((await marinara.storage.get())?.[key] ?? {}) };
+    change(next);
+    await marinara.storage.patch({ [key]: next });
+    trash[key === "trashPics" ? "pics" : "msgs"] = next;
+  });
+  trash.queue = run.catch(() => {});
+  return run;
+}
+async function readTrashStore() {
+  await trash.queue;
+  const saved = (await marinara.storage.get()) ?? {};
+  trash.pics = saved.trashPics ?? {};
+  trash.msgs = saved.trashMsgs ?? {};
+  return saved;
+}
+
+async function trashChat(id) {
+  const chat = await rawApi(chatPath(id));
+  if (trashMark(chat)) return;
+  await rawApi("/api/generate/abort", "POST", { chatId: id }).catch(() => {}); // 써지던 답장은 진짜 삭제 때처럼 멈춘다
+  const mark = { at: trashNow() };
+  const patch = { mfTrash: mark };
+  // 장면(scene) 대화는 원래 대화가 「장면 진행 중」에 묶여 있지 않게 연결을 풀어 두고, 복구할 때 되돌린다.
+  const originId = readMeta(chat.metadata).sceneOriginChatId;
+  if (originId) {
+    const origin = readMeta((await rawApi(chatPath(originId)).catch(() => null))?.metadata);
+    mark.scene = { origin: originId, active: origin.activeSceneChatId === id, busy: origin.sceneBusyCharIds ?? null };
+    patch.sceneOriginChatId = null;
+  }
+  await rawApi(`${chatPath(id)}/metadata`, "PATCH", patch);
+  trash.chats.set(id, { ...chat, metadata: { ...readMeta(chat.metadata), ...patch } });
+  if (mark.scene?.active) await rawApi(`${chatPath(originId)}/metadata`, "PATCH", { activeSceneChatId: null, sceneBusyCharIds: null }).catch(() => {});
+}
+
+async function restoreChat(id) {
+  const { scene } = trashMark(await rawApi(chatPath(id))) ?? {};
+  await rawApi(`${chatPath(id)}/metadata`, "PATCH", { mfTrash: null, ...(scene ? { sceneOriginChatId: scene.origin } : {}) });
+  trash.chats.delete(id);
+  if (scene?.active) {
+    const origin = await rawApi(chatPath(scene.origin)).catch(() => null);
+    if (origin && !readMeta(origin.metadata).activeSceneChatId) await rawApi(`${chatPath(scene.origin)}/metadata`, "PATCH", { activeSceneChatId: id, sceneBusyCharIds: scene.busy }).catch(() => {});
+  }
+}
+
+const picGone = (id) => Object.values(trash.pics).some((pic) => pic.id === id);
+const picPath = (pic) =>
+  pic.kind === "chat"
+    ? `/api/gallery/${encodeURIComponent(pic.id)}?chatId=${encodeURIComponent(pic.owner)}`
+    : pic.kind === "card"
+      ? `/api/${pic.owner}/gallery/${encodeURIComponent(pic.id)}`
+      : `/api/global-gallery/${encodeURIComponent(pic.id)}`;
+
+async function trashPics(kind, owner, rows) {
+  const at = trashNow();
+  await editTrashStore("trashPics", (pics) => {
+    for (const row of rows) pics[`${kind}:${row.id}`] = { kind, owner, id: row.id, at, url: row.url ?? "", name: String(row.customName || row.prompt || "").slice(0, 80) };
+  });
+}
+
+/** 대화 사진 한 장(또는 같은 사진의 여러 버전). 남는 버전이 있으면 마리나라처럼 그 버전을 보이게 한다. */
+async function trashChatPic(chatId, imageId, scope, expected) {
+  const rows = (await rawApi(`/api/gallery/${encodeURIComponent(chatId)}`)).filter((row) => !picGone(row.id));
+  const target = rows.find((row) => row.id === imageId);
+  if (!target) return null;
+  const stackOf = (row) => row.variantGroupId || row.id;
+  const stack = rows.filter((row) => stackOf(row) === stackOf(target));
+  if (expected && (expected.length !== stack.length || stack.some((row) => !expected.includes(row.id)))) return { stale: true };
+  const removed = stack.filter((row) => scope === "stack" || (scope === "others" ? row.id !== imageId : row.id === imageId));
+  const left = stack.filter((row) => !removed.includes(row));
+  const current = stack.find((row) => Number(row.variantSelected) === 1) ?? stack[stack.length - 1];
+  const next = left.length ? (scope === "others" ? target : (left.find((row) => row === current) ?? left[left.length - 1])) : null;
+  if (next && next !== current) await rawApi(`/api/gallery/${encodeURIComponent(chatId)}/images/${encodeURIComponent(next.id)}/select`, "POST", {});
+  await trashPics("chat", chatId, removed);
+  return { success: true, deletedImageIds: removed.map((row) => row.id), selectedImageId: next?.id ?? null, characterCopiesRemoved: 0, personaCopiesRemoved: 0, filesRemoved: 0 };
+}
+
+const jsonAnswer = (value, status = 200) => new Response(JSON.stringify(value), { status, headers: { "content-type": "application/json" } });
+const goneAnswer = () => jsonAnswer({ error: "Not found" }, 404);
+const part = (text) => decodeURIComponent(text);
+
+/** 가로챌 삭제 요청: [주소, 처리]. 처리 중에 실패하면 진짜 삭제로 넘기지 않고 실패로 답한다. */
+const TRASH_DELETES = [
+  [/^\/api\/chats\/group\/([^/]+)$/, async ([, group]) => {
+    for (const chat of await rawApi(`/api/chats/group/${group}`)) if (!trashMark(chat)) await trashChat(chat.id);
+    return new Response(null, { status: 204 });
+  }],
+  [/^\/api\/chats\/([^/]+)$/, async ([, id]) => {
+    await trashChat(part(id));
+    return new Response(null, { status: 204 });
+  }],
+  [/^\/api\/gallery\/([^/]+)\/images\/([^/]+)\/versions$/, async ([, chatId, id], url, body) => {
+    const done = await trashChatPic(part(chatId), part(id), url.searchParams.get("scope") ?? "version", body?.versionIds);
+    if (done?.stale) return jsonAnswer({ error: "Image versions changed. Reopen the delete dialog and try again." }, 409);
+    return done ? jsonAnswer(done) : goneAnswer();
+  }],
+  [/^\/api\/gallery\/([^/]+)$/, async ([, id], url) => {
+    const chatId = url.searchParams.get("chatId");
+    if (!chatId) return null; // 어느 대화의 사진인지 모르면 찾을 수 없다. 마리나라 화면은 늘 함께 보낸다.
+    const done = await trashChatPic(chatId, part(id), "version");
+    return done ? jsonAnswer(done) : goneAnswer();
+  }],
+  [/^\/api\/(characters\/(?:personas\/)?[^/]+)\/gallery\/([^/]+)$/, async ([, owner, id]) => {
+    const row = (await rawApi(`/api/${owner}/gallery`)).find((item) => item.id === part(id));
+    if (!row) return goneAnswer();
+    await trashPics("card", owner, [row]);
+    return jsonAnswer({ success: true });
+  }],
+  [/^\/api\/global-gallery\/([^/]+)$/, async ([, id]) => {
+    const row = (await rawApi("/api/global-gallery")).find((item) => item.id === part(id));
+    if (!row) return goneAnswer();
+    await trashPics("global", "", [row]);
+    return jsonAnswer({ success: true });
+  }],
+];
+
+const liveChats = (rows) =>
+  rows.filter((chat) => {
+    if (!trashMark(chat)) return trash.chats.delete(chat.id), true;
+    trash.chats.set(chat.id, chat);
+    return false;
+  });
+const livePics = (rows) => rows.filter((row) => !picGone(row.id));
+const hasPics = () => Object.keys(trash.pics).length > 0;
+const hasChats = () => trash.chats.size > 0;
+
+/** 휴지통에 있는 것을 뺄 목록: [주소, 볼 필요가 있는지(받은 글), 고치기]. 필요 없으면 받은 답을 그대로 넘긴다. */
+const TRASH_LISTS = [
+  [/^\/api\/chats\/?$|^\/api\/chats\/group\/[^/]+$/, (text) => hasChats() || text.includes('"mfTrash":{'), liveChats],
+  [/^\/api\/chats\/home-feed$/, hasChats, (feed) => ({ ...feed, recentChats: feed.recentChats.filter((item) => !trash.chats.has(item.chat.id)) })],
+  [/^\/api\/chats\/autonomous-candidates$/, hasChats, (rows) => rows.filter((row) => !trash.chats.has(row.id))],
+  [/^\/api\/chats\/counts$/, hasChats, (counts, match, url) => {
+    const next = { ...counts };
+    const by = url.searchParams.get("by");
+    for (const chat of trash.chats.values()) {
+      const ids = Array.isArray(chat.characterIds) ? chat.characterIds : [];
+      for (const key of by === "mode" ? [chat.mode] : by === "character" ? new Set(ids) : []) if (next[key] > 0) next[key] -= 1;
+    }
+    return next;
+  }],
+  [/^\/api\/chats\/([^/]+)\/messages(?:\/[^/]+(?:\/swipes)?)?$/, (text, [, id]) => Object.values(trash.pics).some((pic) => pic.kind === "chat" && pic.owner === part(id) && text.includes(pic.id)), (value) => {
+    const strip = (message) => {
+      const extra = readMeta(message?.extra);
+      if (!Array.isArray(extra.attachments) || !extra.attachments.some((item) => picGone(item?.galleryId))) return message;
+      const next = { ...extra, attachments: extra.attachments.filter((item) => !picGone(item?.galleryId)) };
+      return { ...message, extra: typeof message.extra === "string" ? JSON.stringify(next) : next };
+    };
+    if (Array.isArray(value)) return value.map(strip);
+    return Array.isArray(value?.messages) ? { ...value, messages: value.messages.map(strip) } : strip(value);
+  }],
+  [/^\/api\/chats\/([^/]+)\/trash$/, () => true, (rows) => rows.map((row) => ({ ...row, expiresAt: new Date(msgExpiry(row)).toISOString() }))],
+  [/^\/api\/gallery\/assets\/[^/]+$/, hasPics, (value) => {
+    const keep = (item) => !picGone(String(item.id).split(":").pop());
+    if (Array.isArray(value)) return value.filter(keep);
+    const items = value.items.filter(keep);
+    const ids = value.chatImageIds;
+    return { ...value, items, total: value.total - (ids ? ids.filter(picGone).length : value.items.length - items.length), ...(ids ? { chatImageIds: ids.filter((id) => !picGone(id)) } : {}) };
+  }],
+  [/^\/api\/gallery\/[^/]+$|^\/api\/global-gallery\/?$|^\/api\/characters\/(?:personas\/)?[^/]+\/gallery$|^\/api\/characters\/gallery\/backgrounds$/, hasPics, livePics],
+];
+
+async function trashFetch(input, init) {
+  const pass = () => nativeFetch.call(window, input, init);
+  if (!trash.on) return pass();
+  let url;
+  try {
+    url = new URL(input instanceof Request ? input.url : String(input), location.href);
+  } catch {
+    return pass();
+  }
+  if (url.origin !== location.origin || !/^\/api\/(chats|gallery|global-gallery|characters)(\/|$)/.test(url.pathname)) return pass();
+  const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
+
+  if (method === "DELETE") {
+    for (const [pattern, run] of TRASH_DELETES) {
+      const match = url.pathname.match(pattern);
+      if (!match) continue;
+      try {
+        const answer = await run(match, url, typeof init?.body === "string" ? readMeta(init.body) : null);
+        if (!answer) break;
+        marinara.setTimeout(trashChanged, 0);
+        return answer;
+      } catch (error) {
+        marinara.log.warn("MARINARA FRAME: could not move to trash", error);
+        return error?.status === 404 ? goneAnswer() : jsonAnswer({ error: "휴지통으로 옮기지 못했어요. 잠시 뒤 다시 해 주세요." }, 500);
+      }
+    }
+  }
+  const messages = method === "DELETE" || method === "POST" ? url.pathname.match(/^\/api\/chats\/([^/]+)\/messages\/[^/]+$/) : null;
+  if (messages) {
+    const response = await pass();
+    if (response.ok && (method === "DELETE" || url.pathname.endsWith("/bulk-delete"))) {
+      void response.clone().json().then((done) => {
+        if (done?.trashed && !trash.msgs[part(messages[1])]) return editTrashStore("trashMsgs", (msgs) => { msgs[part(messages[1])] = trashNow(); });
+      }).then(trashChanged).catch(() => {});
+    }
+    return response;
+  }
+  if (method !== "GET") return pass();
+
+  const list = TRASH_LISTS.find(([pattern]) => pattern.test(url.pathname));
+  if (!list) return pass();
+  const response = await pass();
+  if (response.status !== 200) return response;
+  const text = await response.text();
+  const headers = new Headers(response.headers);
+  for (const name of ["content-length", "content-encoding"]) headers.delete(name);
+  const match = url.pathname.match(list[0]);
+  let body = text;
+  try {
+    if (list[1](text, match)) body = JSON.stringify(list[2](JSON.parse(text), match, url));
+  } catch (error) {
+    marinara.log.warn("MARINARA FRAME: could not filter a list", error);
+  }
+  return new Response(body, { status: response.status, statusText: response.statusText, headers });
+}
+window.fetch = trashFetch;
+cleanups.push(() => {
+  trash.on = false; // 다른 확장이 그 위에 또 감쌌으면 되돌릴 수 없으니 그대로 통과만 시킨다
+  if (window.fetch === trashFetch) window.fetch = nativeFetch;
+});
+
+/** 메시지는 휴지통을 처음 켠 때보다 먼저 지운 것도 그때부터 7일을 센다. */
+const msgExpiry = (entry) => Math.max(Date.parse(entry.deletedAt) || 0, Number(settings.trashSetup) || 0) + TRASH_KEEP;
+
+let queryClient = null;
+/** 마리나라가 화면에 들고 있는 목록을 다시 받게 한다. */
+function refreshMarinaraLists() {
+  if (!queryClient) {
+    const host = doc.getElementById("root");
+    const key = host ? Object.keys(host).find((name) => name.startsWith("__reactContainer$")) : "";
+    const first = key ? host[key] : null;
+    const stack = first ? [first.stateNode?.current || first] : [];
+    for (let budget = 0; stack.length && budget < 20000 && !queryClient; budget += 1) {
+      const node = stack.pop();
+      if (typeof node.memoizedProps?.client?.invalidateQueries === "function") queryClient = node.memoizedProps.client;
+      if (node.sibling) stack.push(node.sibling);
+      if (node.child) stack.push(node.child);
+    }
+  }
+  const roots = ["chats", "home-feed", "gallery", "global-gallery", "characters", "persona-gallery"];
+  void queryClient?.invalidateQueries({ predicate: (query) => roots.includes(query.queryKey?.[0]) });
+}
+
+/** 마리나라의 메시지 휴지통을 한 번만 켠다. 나중에 사용자가 끄면 다시 켜지 않는다. */
+async function setupTrash() {
+  if (settings.trashSetup) return;
+  try {
+    const { settings: now = {}, envOverrides } = await rawApi("/api/app-settings/features");
+    const used = now.messageTrash === true || envOverrides?.messageTrash;
+    if (!used) await rawApi("/api/app-settings/features", "PUT", { ...now, messageTrash: true });
+    else {
+      // 전부터 쓰던 메시지 휴지통이면 이미 들어 있는 것도 목록에 올린다.
+      const found = [];
+      for (const chat of await rawApi("/api/chats?view=list")) if ((await rawApi(`${chatPath(chat.id)}/trash`).catch(() => []))?.length) found.push(chat.id);
+      if (found.length) await editTrashStore("trashMsgs", (msgs) => found.forEach((id) => (msgs[id] ??= trashNow())));
+    }
+    save({ trashSetup: trashNow() });
+  } catch (error) {
+    marinara.log.warn("MARINARA FRAME: could not turn on the message trash", error);
+  }
+}
+
+/** 7일이 지난 것을 서버에서 완전히 지운다. 지우기 직전에 표시를 다시 읽어, 다른 기기에서 복구한 것은 건드리지 않는다. */
+async function sweepTrash() {
+  if (sweepTrash.busy || !trash.on) return;
+  sweepTrash.busy = true;
+  let changed = false;
+  const old = (at) => Number(at) > 0 && Number(at) + TRASH_KEEP <= trashNow();
+  const attempt = async (run) => {
+    try {
+      await run();
+      changed = true;
+      return true;
+    } catch (error) {
+      if (error?.status === 404) return true;
+      marinara.log.warn("MARINARA FRAME: could not empty an old trash item", error);
+      return false;
+    }
+  };
+  try {
+    for (const chat of await rawApi("/api/chats?view=list")) {
+      if (!old(trashMark(chat)?.at)) continue;
+      const fresh = await rawApi(chatPath(chat.id)).catch(() => null);
+      if (old(trashMark(fresh)?.at) && (await attempt(() => rawApi(`${chatPath(chat.id)}?force=true`, "DELETE")))) trash.chats.delete(chat.id);
+    }
+    await readTrashStore();
+    for (const [key, pic] of Object.entries(trash.pics)) {
+      if (!old(pic.at)) continue;
+      const fresh = (await readTrashStore()).trashPics?.[key];
+      if (old(fresh?.at) && (await attempt(() => rawApi(picPath(pic), "DELETE")))) await editTrashStore("trashPics", (pics) => delete pics[key]);
+    }
+    if (settings.trashSetup) {
+      for (const id of Object.keys(trash.msgs)) {
+        const entries = await rawApi(`${chatPath(id)}/trash`).catch((error) => (error.status === 404 ? [] : null));
+        if (!entries) continue;
+        const due = entries.filter((entry) => msgExpiry(entry) <= trashNow()).map((entry) => entry.id);
+        for (let i = 0; i < due.length; i += 5000) await attempt(() => rawApi(`${chatPath(id)}/trash/delete`, "POST", { entryIds: due.slice(i, i + 5000) }));
+        if (due.length === entries.length) await editTrashStore("trashMsgs", (msgs) => delete msgs[id]);
+      }
+    }
+  } catch (error) {
+    marinara.log.warn("MARINARA FRAME: could not empty the old trash", error);
+  } finally {
+    sweepTrash.busy = false;
+  }
+  if (changed) trashChanged();
+}
 
 // ── Start ──
 
@@ -2843,8 +3204,7 @@ function openCoverEditor() {
 
 // ── Chat list: every chat on one page, grouped by character or listed by date,
 // with a preview of the picked chat on the right. It sits inside the home page,
-// so the cover, index tabs and taskbar stay. Renaming and deleting stay in
-// Marinara's own list. ──
+// so the cover, index tabs and taskbar stay. Renaming stays in Marinara's own list. ──
 
 const CHAPTERS = ["I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X", "XI", "XII"];
 const roman = (n) => CHAPTERS[n - 1] ?? String(n);
@@ -2873,10 +3233,11 @@ const clInner = h(
   { class: "mf-home__inner mf-cl", hidden: true },
   h(
     "div",
-    { class: "mf-p-head mf-cl__head" },
+    { class: "mf-p-head mf-cl__head mf-cl__head--chats" },
     h("div", { class: "mf-cl__title" }, h("h1", { class: "mf-p-head__title", text: "CHATS" }), clCount),
     h("label", { class: "mf-p-search" }, svg(SEARCH, 15), clSearch),
     h("button", { type: "button", class: "mf-btn mf-btn--primary mf-p-new", text: "+ 새 이야기", onClick: () => void newStory() }),
+    h("button", { type: "button", class: "mf-btn mf-p-new", text: "휴지통", onClick: () => openTrash() }),
   ),
   h("div", { class: "mf-cl__bar" }, clModes, clSorts),
   h("div", { class: "mf-cl__body" }, clList, clPreview),
@@ -2969,7 +3330,7 @@ function withJosa(name) {
 
 function chatRow(chat) {
   const summary = clip(chat.metadata?.summary, 90);
-  return h(
+  const main = h(
     "button",
     {
       type: "button",
@@ -2994,6 +3355,7 @@ function chatRow(chat) {
     h("span", { class: `mf-p-card__mode mf-p-card__mode--${modeDot(chat.mode)} mf-cl-row__mode`, text: modeLabel(chat.mode) }),
     h("span", { class: "mf-cl-row__time", text: relativeTime(chatTime(chat)) }),
   );
+  return h("div", { class: "mf-cl-item" }, main, h("button", { type: "button", class: "mf-cl-del", title: "지우기 (휴지통에 7일 보관)", "aria-label": `${chatName(chat)} 지우기`, onClick: () => void deleteChatNow(chat) }, svg(BIN, 16)));
 }
 
 function renderGroups(list) {
@@ -3074,7 +3436,7 @@ function renderPreview(chat) {
       ),
       h("button", { type: "button", class: "mf-btn mf-btn--primary mf-cl-pv__go", text: "이어서 읽기 →", onClick: () => { closeChats(); void openChatById(chat.id); } }),
       char ? h("button", { type: "button", class: "mf-cl-pv__side", text: "캐릭터 보기", onClick: () => void openViewer(char.id) }) : null,
-      h("button", { type: "button", class: "mf-cl-pv__side", text: "이름 바꾸기 · 지우기는 Marinara 목록에서 ›", onClick: () => { closeChats(); openStock("chats"); } }),
+      h("button", { type: "button", class: "mf-cl-pv__side", text: "이름 바꾸기는 Marinara 목록에서 ›", onClick: () => { closeChats(); openStock("chats"); } }),
     ),
   );
   void loadRecentMessages(chat.id, 12).then(({ messages, count }) => {
@@ -3232,11 +3594,11 @@ let noticeTimer = 0;
 const noticeBox = h("div", { class: "mf-ui mf-notice", role: "status", hidden: true });
 doc.body.append(noticeBox);
 cleanups.push(() => noticeBox.remove());
-function notice(text) {
-  noticeBox.textContent = text;
+function notice(text, action) {
+  noticeBox.replaceChildren(text, ...(action ? [h("button", { type: "button", class: "mf-notice__act", text: action.label, onClick: () => { noticeBox.hidden = true; void action.run(); } })] : []));
   noticeBox.hidden = false;
   marinara.clearTimeout?.(noticeTimer);
-  noticeTimer = marinara.setTimeout(() => (noticeBox.hidden = true), 2600);
+  noticeTimer = marinara.setTimeout(() => (noticeBox.hidden = true), action ? 7000 : 2600);
 }
 
 async function copyText(text) {
@@ -3447,6 +3809,238 @@ function openReceipt() {
 doc.addEventListener("mf:open-receipt", openReceipt);
 cleanups.push(() => doc.removeEventListener("mf:open-receipt", openReceipt));
 
+// ── 휴지통 쪽 (홈 안). 옮기고 지우는 일은 위쪽 「휴지통」 구역에서 한다. ──
+
+const BIN = ["M4 7h16", "M9 7V4h6v3", "M6 7l1 13h10l1-13", "M10 11v5", "M14 11v5"];
+const tsState = { filter: "all", items: [], loading: false, busy: false, limit: 100, msgOff: false };
+const tsCount = h("span", { class: "mf-cl__count" });
+const tsFilters = h("div", { class: "mf-cl__modes", role: "tablist", "aria-label": "지운 것 종류" });
+const tsList = h("div", { class: "mf-ts__list" });
+const tsEmpty = h("button", { type: "button", class: "mf-btn mf-p-new", text: "휴지통 비우기", onClick: () => void emptyTrash() });
+const tsInner = h(
+  "div",
+  { class: "mf-home__inner mf-cl mf-ts", hidden: true },
+  h("div", { class: "mf-p-head mf-cl__head" }, h("div", { class: "mf-cl__title" }, h("h1", { class: "mf-p-head__title", text: "TRASH" }), tsCount), h("span", { class: "mf-un__spacer" }), tsEmpty),
+  h("p", { class: "mf-un__lead", text: "지운 대화·메시지·사진을 7일 동안 보관해요. 7일이 지나면 그 뒤 마리나라를 열 때 서버에서 완전히 지워져요. 게임 모드에서 지운 메시지는 마리나라가 보관하지 않아서 복구할 수 없어요." }),
+  h("div", { class: "mf-cl__bar" }, tsFilters),
+  tsList,
+);
+home.append(tsInner);
+views.trash = tsInner;
+
+function openTrash() {
+  showView("trash");
+  tsState.limit = 100;
+  renderTrash();
+  void loadTrash();
+}
+
+/** 휴지통 내용이 바뀐 뒤: FRAME 목록과 열려 있는 휴지통 쪽을 맞춘다. */
+function trashChanged() {
+  void loadChats().then(() => {
+    renderRecent();
+    renderTasks();
+    renderChatList();
+    if (root.dataset.mfScreen === "home") void renderPage();
+  });
+  if (viewOpen === "trash" && !tsState.busy) void loadTrash();
+}
+
+async function loadTrash() {
+  const token = (loadTrash.token = (loadTrash.token ?? 0) + 1);
+  tsState.loading = true;
+  try {
+    const [rows, , feature] = await Promise.all([rawApi("/api/chats?view=list"), readTrashStore(), rawApi("/api/app-settings/features").catch(() => null), loadCharacters()]);
+    const live = new Map();
+    const items = [];
+    for (const chat of rows) {
+      const mark = trashMark(chat);
+      if (!mark) live.set(chat.id, chat);
+      else items.push({ kind: "chat", key: chat.id, at: mark.at, end: mark.at + TRASH_KEEP, title: chatName(chat), sub: [modeLabel(chat.mode), charLabel(chat)].filter(Boolean).join(" · "), chat });
+    }
+    for (const [key, pic] of Object.entries(trash.pics)) {
+      const where = pic.kind === "chat" ? rows.find((chat) => chat.id === pic.owner)?.name : pic.kind === "card" ? "캐릭터·페르소나 갤러리" : "전체 갤러리";
+      items.push({ kind: "pic", key, at: pic.at, end: pic.at + TRASH_KEEP, title: pic.name || "사진", sub: where || "대화 사진", pic });
+    }
+    // 휴지통에 있는 대화의 메시지는 그 대화와 함께 돌아오므로 따로 보이지 않는다.
+    await Promise.all(
+      Object.keys(trash.msgs).filter((id) => live.has(id)).map(async (id) => {
+        const groups = new Map(); // 한 번에 지운 메시지는 한 줄로 묶는다
+        for (const entry of await rawApi(`${chatPath(id)}/trash`)) groups.set(entry.deletedAt, [...(groups.get(entry.deletedAt) ?? []), entry]);
+        for (const [at, entries] of groups) {
+          const text = clip(String(entries[0].content ?? "").replace(/\s+/g, " ").trim(), 90) || "내용 없는 메시지";
+          items.push({ kind: "msg", key: `${id}|${at}`, at: Date.parse(at) || 0, end: msgExpiry(entries[0]), title: text, sub: `${chatName(live.get(id))} · 메시지 ${entries.length}개`, chatId: id, ids: entries.map((entry) => entry.id) });
+        }
+      }),
+    );
+    if (token !== loadTrash.token) return;
+    tsState.items = items.sort((a, b) => b.at - a.at);
+    tsState.msgOff = !(feature?.effective?.messageTrash ?? feature?.settings?.messageTrash);
+    tsState.failed = false;
+  } catch (error) {
+    if (token !== loadTrash.token) return;
+    marinara.log.warn("MARINARA FRAME: could not read the trash", error);
+    tsState.failed = true;
+  }
+  tsState.loading = false;
+  renderTrash();
+}
+
+async function restoreTrashItem(item) {
+  if (item.kind === "chat") return restoreChat(item.key);
+  if (item.kind === "pic") return editTrashStore("trashPics", (pics) => delete pics[item.key]);
+  const done = await rawApi(`${chatPath(item.chatId)}/trash/restore`, "POST", { entryIds: item.ids });
+  if (done?.conflictEntryIds?.length) throw new Error("some messages could not be restored");
+}
+
+async function dropTrashItem(item) {
+  const gone = (error) => {
+    if (error.status !== 404) throw error;
+  };
+  if (item.kind === "chat") {
+    await rawApi(`${chatPath(item.key)}?force=true`, "DELETE").catch(gone);
+    trash.chats.delete(item.key);
+  } else if (item.kind === "pic") {
+    await rawApi(picPath(item.pic), "DELETE").catch(gone);
+    await editTrashStore("trashPics", (pics) => delete pics[item.key]);
+  } else await rawApi(`${chatPath(item.chatId)}/trash/delete`, "POST", { entryIds: item.ids }).catch(gone);
+}
+
+async function runTrash(items, run, done) {
+  if (tsState.busy) return;
+  tsState.busy = true;
+  renderTrash();
+  let failed = null;
+  let count = 0;
+  for (const item of items) {
+    try {
+      await run(item);
+      count += 1;
+    } catch (error) {
+      failed = error;
+      marinara.log.warn("MARINARA FRAME: trash action failed", error);
+    }
+  }
+  tsState.busy = false;
+  refreshMarinaraLists();
+  trashChanged();
+  if (!failed) notice(done);
+  else if (failed.status === 409) notice(`${items.length - count}개는 지금 쓰이는 중이라 처리하지 못했어요.`);
+  else notice(`${items.length - count}개를 처리하지 못했어요. 잠시 뒤 다시 해 주세요.`);
+}
+
+const tsShown = () => tsState.items.filter((item) => tsState.filter === "all" || item.kind === tsState.filter);
+function emptyTrash() {
+  const items = tsShown();
+  if (!items.length || !confirm(`${items.length}개를 지금 완전히 지울까요? 되돌릴 수 없어요.`)) return;
+  return runTrash(items, dropTrashItem, "휴지통을 비웠어요.");
+}
+
+const TS_KINDS = { chat: "대화", msg: "메시지", pic: "사진" };
+function trashRow(item) {
+  const left = Math.max(0, Math.ceil((item.end - trashNow()) / TRASH_DAY));
+  const char = item.chat && charOf(item.chat);
+  const face =
+    item.kind === "pic" && item.pic.url
+      ? h("span", { class: "mf-ts-row__face" }, h("img", { src: item.pic.url, alt: "", loading: "lazy" }))
+      : item.kind === "chat"
+        ? pictureTile(char?.card?.name || item.title, char?.avatarPath, "mf-ts-row__face")
+        : h("span", { class: "mf-ts-row__face" }, svg(BIN, 18));
+  return h(
+    "article",
+    { class: "mf-ts-row" },
+    face,
+    h("span", { class: "mf-ts-row__text" }, h("b", { text: item.title }), h("small", { text: `${TS_KINDS[item.kind]} · ${item.sub}` })),
+    h("span", { class: "mf-ts-row__left", title: `${new Date(item.end).toLocaleString("ko-KR")}까지`, text: left ? `${left}일 남음` : "곧 지워짐" }),
+    h(
+      "span",
+      { class: "mf-ts-row__tools" },
+      h("button", { type: "button", class: "mf-btn", disabled: tsState.busy, "aria-label": `${item.title} 복구`, text: "복구", onClick: () => void runTrash([item], restoreTrashItem, "복구했어요.") }),
+      h(
+        "button",
+        {
+          type: "button",
+          class: "mf-cl-del",
+          disabled: tsState.busy,
+          title: "완전히 지우기",
+          "aria-label": `${item.title} 완전히 지우기`,
+          onClick: () => {
+            if (confirm(`'${clip(item.title, 30)}'을(를) 지금 완전히 지울까요? 되돌릴 수 없어요.`)) void runTrash([item], dropTrashItem, "완전히 지웠어요.");
+          },
+        },
+        svg(BIN, 16),
+      ),
+    ),
+  );
+}
+
+function renderTrash() {
+  if (viewOpen !== "trash") return;
+  const { items, loading, failed, filter } = tsState;
+  tsCount.textContent = `${items.length}개 보관 중`;
+  tsEmpty.disabled = tsState.busy || !tsShown().length;
+  tsFilters.replaceChildren(
+    ...[["all", "전체"], ...Object.entries(TS_KINDS)].map(([id, label]) =>
+      h("button", { type: "button", role: "tab", class: "mf-cl__mode", "aria-selected": String(filter === id), onClick: () => { tsState.filter = id; renderTrash(); } }, label, h("em", { text: String(id === "all" ? items.length : items.filter((item) => item.kind === id).length) })),
+    ),
+  );
+  const list = tsShown();
+  const note =
+    tsState.msgOff && (filter === "all" || filter === "msg")
+      ? h("p", { class: "mf-ts__warn" }, "마리나라의 메시지 휴지통이 꺼져 있어서 지금 지우는 메시지는 바로 사라져요. ", h("button", { type: "button", class: "mf-cl-pv__side", text: "켜기 ›", onClick: () => void turnOnMessageTrash() }))
+      : null;
+  const rows = list.slice(0, tsState.limit).map(trashRow);
+  if (!rows.length) rows.push(h("p", { class: "mf-cl__empty", text: failed ? "휴지통을 불러오지 못했어요. 잠시 뒤 다시 열어 주세요." : loading ? "불러오는 중…" : "휴지통이 비어 있어요." }));
+  if (list.length > tsState.limit) rows.push(h("button", { type: "button", class: "mf-cl-group__more", text: `${list.length - tsState.limit}개 더 보기 ›`, onClick: () => { tsState.limit += 200; renderTrash(); } }));
+  tsList.replaceChildren(...[note, ...rows].filter(Boolean));
+}
+
+async function turnOnMessageTrash() {
+  try {
+    const { settings: now = {} } = await rawApi("/api/app-settings/features");
+    await rawApi("/api/app-settings/features", "PUT", { ...now, messageTrash: true });
+    notice("메시지 휴지통을 켰어요.");
+  } catch {
+    notice("켜지 못했어요. 잠시 뒤 다시 해 주세요.");
+  }
+  void loadTrash();
+}
+
+/** 대화 목록의 지우기 버튼. 휴지통에서 되돌릴 수 있으니 묻지 않고 바로 지우고, 알림에서 되돌리게 한다. */
+async function deleteChatNow(chat) {
+  try {
+    await trashChat(chat.id);
+  } catch (error) {
+    marinara.log.warn("MARINARA FRAME: could not delete a chat", error);
+    notice("지우지 못했어요. 잠시 뒤 다시 해 주세요.");
+    return;
+  }
+  chats = chats.filter((item) => item.id !== chat.id);
+  refreshMarinaraLists();
+  trashChanged();
+  notice(`'${clip(chatName(chat), 20)}' 대화를 휴지통으로 옮겼어요.`, {
+    label: "되돌리기",
+    run: async () => {
+      try {
+        await restoreChat(chat.id);
+        notice("대화를 되돌렸어요.");
+      } catch {
+        notice("되돌리지 못했어요. 휴지통에서 다시 해 주세요.");
+      }
+      refreshMarinaraLists();
+      trashChanged();
+    },
+  });
+}
+
+void (async () => {
+  await setupTrash();
+  if (hasChats() || hasPics()) refreshMarinaraLists(); // FRAME보다 먼저 받은 목록에서도 빼기
+  await wait(10000);
+  await sweepTrash();
+})();
+marinara.setInterval(() => void sweepTrash(), 3600000);
+
 const lineOf = (text, fallback) => String(text ?? "").replace(/\s+/g, " ").trim() || fallback;
 const dateOf = (ms) => (ms ? new Date(ms).toLocaleDateString("ko-KR", { month: "2-digit", day: "2-digit" }).replace(/\.\s?/g, ".").replace(/\.$/, "") : "");
 
@@ -3572,7 +4166,7 @@ const plain = (text, fallback) => lineOf(String(text ?? "").replace(/[*_~`#>]+/g
 
 const chatsUsing = (test) => chats.filter(test).length;
 
-/** The page inside a view (one lorebook, preset or connection) shows on its own; the list hides. */
+/** The page inside a view (one lorebook or preset) shows on its own; the list hides. */
 function setSub(inner, id) {
   inner.dataset.mfMode = id ? "detail" : "list";
   if (root.dataset.mfView !== inner.dataset.mfName) return;
@@ -4010,84 +4604,8 @@ function renderPresetDetail(preset) {
   ].filter(Boolean));
 }
 
-// ── Easy connections page (inside the home, like the lorebooks): every AI connection
-// as a card with its model and what it is used for, a page per connection, and a
-// check that it answers. Keys and everything else are changed in Marinara's editor. ──
-
-ENGINE.push("openConnectionDetail");
-
-const PLUG = ["M9 3v5", "M15 3v5", "M7 8h10v3a5 5 0 0 1-10 0z", "M12 16v5"];
-
-const PROVIDERS = {
-  openai: "OpenAI",
-  openai_chatgpt: "ChatGPT",
-  anthropic: "Anthropic",
-  claude_subscription: "Claude 구독",
-  grok_subscription: "Grok 구독",
-  google: "Google Gemini",
-  google_vertex: "Vertex AI",
-  mistral: "Mistral",
-  cohere: "Cohere",
-  openrouter: "OpenRouter",
-  nanogpt: "NanoGPT",
-  xai: "xAI",
-  arli: "Arli AI",
-  zai: "Z.AI",
-  custom: "직접 연결",
-  image_generation: "그림 만들기",
-  video_generation: "영상 만들기",
-  audio: "소리",
-  decision: "자동 고르기",
-};
-const CONN_KINDS = [
-  ["all", "전체", () => true],
-  ["chat", "대화", (conn) => connKind(conn) === "chat"],
-  ["media", "그림 · 영상 · 소리", (conn) => connKind(conn) === "media"],
-];
-const connKind = (conn) => (["image_generation", "video_generation", "audio"].includes(conn.provider) ? "media" : "chat");
-const providerName = (conn) => PROVIDERS[conn.provider] || conn.provider || "알 수 없음";
-/** Two letters for the card tile, drawn in the theme's colors. */
-function monogram(conn) {
-  const name = providerName(conn);
-  const caps = name.match(/[A-Z]/g) ?? [];
-  if (caps.length >= 2) return caps.slice(0, 2).join("");
-  return name.replace(/[^A-Za-z가-힣]/g, "").slice(0, 2) || "AI";
-}
-const hostOf = (url) => {
-  try {
-    return new URL(url).host;
-  } catch {
-    return "";
-  }
-};
-const flag = (value) => value === true || value === "true";
-
-function connRoles(conn) {
-  return [flag(conn.isDefault) && "기본 대화", flag(conn.fallbackForMain) && "대신 쓰기", flag(conn.useForRandom) && "랜덤에 씀", flag(conn.defaultForAgents) && "에이전트 기본", flag(conn.fallbackForAgents) && "에이전트 대신"].filter(Boolean);
-}
-
-const cnState = { filter: "all", pick: null, find: "", sort: "name", tests: new Map() };
-const cnCount = h("span", { class: "mf-cl__count" });
-const cnFilters = h("div", { class: "mf-cl__modes", role: "tablist", "aria-label": "연결 종류" });
-const cnList = h("div", { class: "mf-bk__list" });
-const cnDetail = h("section", { class: "mf-bk__detail", "aria-label": "연결 내용" });
-const cnInner = h(
-  "div",
-  { class: "mf-home__inner mf-cl mf-bk mf-cn", "data-mf-name": "connections", "data-mf-mode": "list", hidden: true },
-  h(
-    "div",
-    { class: "mf-p-head mf-cl__head" },
-    h("div", { class: "mf-cl__title" }, h("h1", { class: "mf-p-head__title", text: "CONNECTIONS" }), cnCount),
-    h("span", { class: "mf-un__spacer" }),
-    h("button", { type: "button", class: "mf-btn mf-p-new", text: "+ 새 연결", onClick: () => void newConnection() }),
-  ),
-  h("p", { class: "mf-bk__lead" }, leadIcon(PLUG), "연결은 AI와 이어 주는 ", h("b", { text: "전화선" }), "이에요. 어떤 모델과 이야기할지, 어디로 보낼지 정해요."),
-  h("div", { class: "mf-cl__bar mf-bk__bar" }, cnFilters),
-  listTools("연결 이름, 모델 찾기", [["name", "이름순"], ["recent", "최근 고친 순"], ["used", "많이 쓰는 순"]], cnState, () => renderConnections()),
-  h("div", { class: "mf-bk__body" }, cnList, cnDetail),
-);
-home.append(cnInner);
-views.connections = cnInner;
+// ── 연결 목록: 마리나라 원래 연결 화면(정렬 · 폴더 · 검색)을 그대로 쓴다.
+// 아래 목록은 그림 프리셋 쪽이 「연결에서 옮겨 오기」에 쓴다. ──
 
 let connections = [];
 async function loadConnections() {
@@ -4097,137 +4615,6 @@ async function loadConnections() {
   } catch (error) {
     marinara.log.warn("MARINARA FRAME: could not read connections", error);
   }
-}
-
-function openConnections() {
-  showView("connections");
-  cnState.pick = null;
-  renderConnections();
-  void Promise.all([loadConnections(), loadChats()]).then(renderConnections);
-}
-
-function showConnection(id) {
-  cnState.pick = id;
-  renderConnections();
-  toTop();
-}
-
-async function newConnection() {
-  const openModal = await engineSoon("openModal");
-  if (openModal) openModal("create-connection");
-  else {
-    hideView();
-    openStock("connections");
-  }
-}
-
-function editConnection(id) {
-  const open = engine("openConnectionDetail");
-  hideView();
-  if (open) {
-    engine("closeRightPanel")?.();
-    open(id);
-    marinara.setTimeout(refresh, 150);
-  } else openStock("connections");
-}
-
-async function testConnection(conn) {
-  cnState.tests.set(conn.id, { busy: true });
-  renderConnections();
-  try {
-    const result = await api(`/api/connections/${encodeURIComponent(conn.id)}/test`, "POST", {});
-    cnState.tests.set(conn.id, { ok: !!result?.success, ms: result?.latencyMs, message: result?.message });
-  } catch (error) {
-    cnState.tests.set(conn.id, { ok: false, message: error?.message });
-  }
-  renderConnections();
-}
-
-const usedBy = (conn) => chatsUsing((chat) => chat.connectionId === conn.id);
-const contextLabel = (n) => (Number(n) >= 1000 ? `${Math.round(Number(n) / 1000).toLocaleString("ko-KR")}k 토큰` : "");
-
-function renderConnections() {
-  if (viewOpen !== "connections") return;
-  cnCount.textContent = `연결 ${connections.length}`;
-  cnFilters.replaceChildren(
-    ...CONN_KINDS.map(([id, label, test]) =>
-      h("button", { type: "button", role: "tab", class: "mf-cl__mode", "aria-selected": String(cnState.filter === id), onClick: () => { cnState.filter = id; renderConnections(); } }, label, h("em", { text: String(connections.filter(test).length) })),
-    ),
-  );
-  const sorter = cnState.sort === "recent" ? byRecent : cnState.sort === "used" ? (x, y) => usedBy(y) - usedBy(x) || byName(x, y) : byName;
-  const shown = connections
-    .filter(CONN_KINDS.find(([id]) => id === cnState.filter)[2])
-    .filter((conn) => !cnState.find || [conn.name, conn.model, providerName(conn)].some((text) => String(text ?? "").toLowerCase().includes(cnState.find)))
-    .sort(sorter);
-  const conn = connections.find((item) => item.id === cnState.pick) ?? null;
-  if (cnState.pick && !conn && connections.length) cnState.pick = null;
-  setSub(cnInner, cnState.pick);
-  cnList.replaceChildren(
-    ...(shown.length
-      ? shown.map((item) => {
-          const roles = connRoles(item);
-          const used = usedBy(item);
-          return h(
-            "button",
-            { type: "button", class: `mf-bk-item mf-bk-item--card mf-cn-card${roles.length || used ? " mf-bk-item--all" : ""}`, onClick: () => showConnection(item.id) },
-            h("span", { class: "mf-bk-item__icon mf-cn-tile", "aria-hidden": "true", text: monogram(item) }),
-            h(
-              "span",
-              { class: "mf-bk-item__text" },
-              h("b", { text: item.name || "이름 없는 연결" }),
-              h("small", { class: "mf-bk-item__scope", text: roles[0] ?? (used ? `대화 ${used}곳에서 쓰는 중` : providerName(item)) }),
-              h("small", { text: [roles.length ? providerName(item) : "", item.model].filter(Boolean).join(" · ") || "모델을 아직 안 골랐어요" }),
-            ),
-          );
-        })
-      : [h("p", { class: "mf-cl__empty", text: connections.length ? "찾은 연결이 없어요." : "아직 연결이 없어요. + 새 연결로 AI를 이어 보세요." })]),
-  );
-  renderConnectionDetail(conn);
-}
-
-function renderConnectionDetail(conn) {
-  if (!conn) {
-    cnDetail.replaceChildren();
-    return;
-  }
-  const roles = connRoles(conn);
-  const used = usedBy(conn);
-  const test = cnState.tests.get(conn.id);
-  const fact = (label, value) => (value ? h("div", { class: "mf-cn-fact" }, h("dt", { text: label }), h("dd", { text: value })) : null);
-  cnDetail.replaceChildren(
-    ...[
-      backLink("연결 목록", () => showConnection(null)),
-      h(
-        "header",
-        { class: "mf-bk-head" },
-        h("span", { class: "mf-bk-head__icon mf-cn-tile", "aria-hidden": "true", text: monogram(conn) }),
-        h("span", { class: "mf-bk-head__text" }, h("h2", { text: conn.name || "이름 없는 연결" }), h("small", { text: [providerName(conn), conn.model].filter(Boolean).join(" · ") })),
-        h("button", { type: "button", class: "mf-btn", text: "Marinara에서 고치기", onClick: () => editConnection(conn.id) }),
-      ),
-      roles.length ? h("div", { class: "mf-cn-roles" }, roles.map((role) => h("span", { class: "mf-bk-key mf-bk-key--always", text: role }))) : null,
-      h(
-        "dl",
-        { class: "mf-cn-facts" },
-        fact("모델", conn.model || "아직 안 골랐어요"),
-        fact("보내는 곳", hostOf(conn.baseUrl)),
-        fact("기억하는 양", contextLabel(conn.maxContext)),
-        fact("쓰는 대화", used ? `${used}곳` : "아직 없어요"),
-        fact("고친 날", conn.updatedAt ? new Date(conn.updatedAt).toLocaleDateString("ko-KR") : ""),
-      ),
-      h(
-        "div",
-        { class: "mf-cn-test" },
-        h("button", { type: "button", class: "mf-btn mf-btn--primary", disabled: !!test?.busy, text: test?.busy ? "확인하는 중…" : "연결 확인", onClick: () => void testConnection(conn) }),
-        test && !test.busy
-          ? h("span", {
-              class: `mf-cn-test__result${test.ok ? " mf-cn-test__result--ok" : ""}`,
-              text: test.ok ? `✓ 잘 이어져요${test.ms ? ` (${(test.ms / 1000).toFixed(1)}초)` : ""}` : `✕ 이어지지 않아요${test.message ? `: ${clip(test.message, 120)}` : ""}`,
-            })
-          : h("span", { class: "mf-cn-test__hint", text: "AI에게 짧게 말을 걸어 답이 오는지 봐요." }),
-      ),
-      h("p", { class: "mf-bk-foot" }, "API 키, 모델 바꾸기, 세부 값은 ", h("button", { type: "button", class: "mf-bk-link", text: "Marinara 편집기", onClick: () => editConnection(conn.id) }), "에서 고쳐요. 키는 이 테마가 읽지 않아요."),
-    ].filter(Boolean),
-  );
 }
 
 // ── Character library page (inside the home): tag chips, sort, the characters
@@ -5189,12 +5576,13 @@ function renderMy() {
     h(
       "div",
       { class: "mf-my__card mf-my__rows" },
-      row("연결", "AI 모델", () => { closePhonePage(); openConnections(); }),
+      row("연결", "AI 모델", () => openStockPanel("connections")),
       row("프리셋", "말투 지침서", () => openStockPanel("presets")),
       row("로어북", "설정집", () => openStockPanel("lorebooks")),
       row("유저 노트", "AI에게 늘 붙는 메모", () => { closePhonePage(); openNotes(); }),
       row("그림 프리셋", "베이스 프롬프트 · 네거티브", () => { closePhonePage(); openArt(); }),
       row("API 영수증", "사용액 · 크레딧", () => { closePhonePage(); openReceipt(); }),
+      row("휴지통", "7일 보관 · 복구", () => { closePhonePage(); openTrash(); }),
       row("에이전트", "도우미", () => openStockPanel("agents")),
       row("테마 꾸미기", settings.palette === "theme" ? "내 테마 색" : "코랄", (event) => openThemeSlip(event.currentTarget)),
     ),
@@ -5311,9 +5699,9 @@ marinara.setInterval(() => {
 // and steps back through a short trail of them. ──
 
 const BACK = { trail: [], cur: null, pending: null, sampling: false, armed: false, ownPops: 0, otherPops: 0, restoring: false };
-const BACK_VIEWS = { chats: () => openChats(), notes: () => openNotes(), lorebooks: () => openLorebooks(), presets: () => openPresets(), library: () => openLibrary(), connections: () => openConnections() };
-/** Pages inside a view (one lorebook, one preset, one connection), shown by id. */
-const BACK_SUBS = { lorebooks: (id) => showLorebook(id), presets: (id) => void showPreset(id), connections: (id) => showConnection(id) };
+const BACK_VIEWS = { chats: () => openChats(), notes: () => openNotes(), lorebooks: () => openLorebooks(), presets: () => openPresets(), library: () => openLibrary() };
+/** Pages inside a view (one lorebook, one preset), shown by id. */
+const BACK_SUBS = { lorebooks: (id) => showLorebook(id), presets: (id) => void showPreset(id) };
 
 function screenNow() {
   const chat = readOpenChatId();
@@ -5327,6 +5715,7 @@ function screenNow() {
     phone: phonePage || null,
   };
 }
+BACK_VIEWS.trash = () => openTrash();
 const screenKey = (s) => (s ? [s.chat, s.view, s.sub, s.panel, s.viewer, s.phone].map((v) => v || "").join("|") : "");
 
 /** Called whenever the screen may have changed. Marinara's page changes all the time,
@@ -5471,11 +5860,13 @@ if (history.state?.mfBack) BACK.armed = true;
 trackScreen.ready = true;
 trackScreen();
 
-// 메뉴 패널(RightPanelDesktop)에서 항목을 눌러 편집 창이 열릴 때 패널을 자동으로 닫음 (캐릭터·페르소나·로어북·프리셋·연결·에이전트 공통)
+// 메뉴 패널(RightPanelDesktop)에서 항목을 눌러 편집 창이 열릴 때 패널을 자동으로 닫음 (캐릭터·페르소나·로어북·프리셋·에이전트 공통)
 listen(doc, "click", (event) => {
   const target = event.target instanceof Element ? event.target : null;
   const desktopPanel = target?.closest('[data-component="RightPanelDesktop"]');
   if (!desktopPanel) return;
+  // 연결은 모델을 눌러도 편집 창이 목록 위에 따로 떠서, 목록을 닫지 않는다.
+  if (target.closest("[data-connections-panel]")) return;
   // Layer 1용 클릭 시각 기록 (헤더 닫기/검색/탭/스위치/폴더 조작 제외)
   if (!target.closest('.mari-right-panel-header, [role="tablist"], [role="switch"], [role="checkbox"], [data-settings-switch-track], input, select, textarea, [data-folder-drag-handle]')) {
     lastPanelClick = { at: Date.now(), screen: currentScreen() };
@@ -6992,6 +7383,260 @@ listen(doc, "click", (event) => {
   const boot = () => { void loadState().then(start); };
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", boot, { once: true });
   else boot();
+})();
+
+// ──────────────────────────────────────────────
+// 커서 반짝이 (「반짝 커서」 확장 v1.4.5 통합 모듈 · 색만 분홍으로, PC 전용)
+// ──────────────────────────────────────────────
+(() => {
+  "use strict";
+
+  // Do not run this extension on phones or tablets.
+  // userAgentData.mobile covers modern Chromium-based mobile browsers,
+  // the UA fallback covers common mobile browsers, and the MacIntel check
+  // catches iPadOS when it reports a desktop-style user agent.
+  const isMobileDevice =
+    navigator.userAgentData?.mobile === true ||
+    /Android|iPhone|iPad|iPod|Mobile|IEMobile|Opera Mini/i.test(navigator.userAgent || "") ||
+    (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+
+  if (isMobileDevice) {
+    return;
+  }
+
+  const ROOT_ID = "mf-cursor-sparkle";
+  const old = document.getElementById(ROOT_ID);
+  if (old) old.remove();
+
+  const canvas = document.createElement("canvas");
+  canvas.id = ROOT_ID;
+  canvas.setAttribute("aria-hidden", "true");
+  Object.assign(canvas.style, {
+    position: "fixed",
+    inset: "0",
+    width: "100vw",
+    height: "100vh",
+    zIndex: "2147483646",
+    pointerEvents: "none"
+  });
+
+  const ctx = canvas.getContext("2d", { alpha: true });
+  if (!ctx) return;
+
+  const COLORS = ["#ff9ec4", "#f77fb0", "#ffb8d2"];
+  const SYMBOLS = ["♥", "♡", "✦", "✧", "⋆", "•"];
+  const particles = [];
+  const MAX_PARTICLES = 130;
+
+  let dpr = 1;
+  let width = window.innerWidth;
+  let height = window.innerHeight;
+
+  let pointerX = Math.round(width * 0.5);
+  let pointerY = Math.round(height * 0.4);
+  let prevPointerX = pointerX;
+  let prevPointerY = pointerY;
+
+  let lastMoveSpawn = 0;
+  let lastIdleSpawn = 0;
+  let rafId = 0;
+  let lastFrame = performance.now();
+  let running = false;
+
+  const rand = (min, max) => min + Math.random() * (max - min);
+  const pick = (items) => items[(Math.random() * items.length) | 0];
+
+  function resize() {
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    width = window.innerWidth;
+    height = window.innerHeight;
+    canvas.width = Math.max(1, Math.round(width * dpr));
+    canvas.height = Math.max(1, Math.round(height * dpr));
+    canvas.style.width = `${width}px`;
+    canvas.style.height = `${height}px`;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+
+  function spawn(x, y, directionX = 0, directionY = 0, moving = false) {
+    if (particles.length >= MAX_PARTICLES) return;
+
+    const symbol = pick(SYMBOLS);
+    const dot = symbol === "•";
+
+    // Mixed fall modes:
+    // Some particles fall almost straight down.
+    // Others receive a gentle diagonal velocity from the moment they are created,
+    // so they travel naturally in a steady left/right diagonal instead of bending suddenly.
+    const diagonalFall = Math.random() >= 0.45;
+    const driftSign = diagonalFall ? (Math.random() < 0.5 ? -1 : 1) : 0;
+    const horizontalSpeed = diagonalFall ? rand(4.5, 12.0) * driftSign : rand(-0.35, 0.35);
+
+    // Spawn behind the cursor rather than directly on top of it.
+    // Normalize motion direction, then offset opposite that direction.
+    const mag = Math.hypot(directionX, directionY);
+    let nx = 0;
+    let ny = 0;
+
+    if (mag > 0.01) {
+      nx = directionX / mag;
+      ny = directionY / mag;
+    }
+
+    const trailDistance = moving ? rand(8, 16) : rand(8, 14);
+    const spawnX = x - nx * trailDistance + 6 + rand(-3, 3);
+    const spawnY = y - ny * trailDistance + rand(7, 13);
+
+    particles.push({
+      x: spawnX,
+      y: spawnY,
+
+      // Constant gentle horizontal speed creates a natural diagonal trajectory.
+      vx: horizontalSpeed,
+
+      // Vertical speed remains individually randomized.
+      vy: rand(10, 34),
+      gravity: rand(1.6, 3.8),
+
+      size: dot ? rand(2.6, 4.8) : rand(7.2, 10.8),
+      scale: rand(0.82, 1.12),
+      rotation: rand(-0.16, 0.16),
+
+      // Diagonal particles lean very slightly in their travel direction.
+      spin: diagonalFall ? driftSign * rand(0.01, 0.045) : rand(-0.01, 0.01),
+
+      color: pick(COLORS),
+      symbol,
+      age: 0,
+
+      // Much longer life.
+      life: rand(2.8, 5.2)
+    });
+  }
+
+  function onPointerMove(event) {
+    if (event.pointerType === "touch") return;
+
+    const newX = event.clientX;
+    const newY = event.clientY;
+    const dx = newX - pointerX;
+    const dy = newY - pointerY;
+
+    prevPointerX = pointerX;
+    prevPointerY = pointerY;
+    pointerX = newX;
+    pointerY = newY;
+
+    const now = performance.now();
+
+    // Still responsive while moving.
+    if (now - lastMoveSpawn < 110) return;
+    lastMoveSpawn = now;
+
+    spawn(pointerX, pointerY, dx, dy, true);
+
+    // Occasional second particle for a richer moving trail.
+    if (Math.random() < 0.08) {
+      spawn(pointerX, pointerY, dx, dy, true);
+    }
+  }
+
+  function drawParticle(p) {
+    const t = p.age / p.life;
+
+    // Keep the particle visible for most of its life, then fade gently.
+    let alpha;
+    if (t < 0.15) {
+      alpha = 0.95;
+    } else if (t < 0.72) {
+      alpha = 0.95 - (t - 0.15) * 0.18;
+    } else {
+      alpha = Math.max(0, 0.84 * (1 - (t - 0.72) / 0.28));
+    }
+
+    const scale = p.scale * (1 - t * 0.10);
+
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.translate(p.x, p.y);
+    ctx.rotate(p.rotation);
+    ctx.scale(scale, scale);
+
+    if (p.symbol === "•") {
+      ctx.fillStyle = p.color;
+      ctx.beginPath();
+      ctx.arc(0, 0, p.size * 0.45, 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+      ctx.fillStyle = p.color;
+      ctx.font = `700 ${p.size}px "Segoe UI Symbol","Apple Color Emoji",sans-serif`;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.shadowColor = "rgba(247,127,176,.35)";
+      ctx.shadowBlur = 3;
+      ctx.fillText(p.symbol, 0, 0);
+    }
+
+    ctx.restore();
+  }
+
+  function frame(now) {
+    if (!running) return;
+
+    const dt = Math.min(0.033, Math.max(0.001, (now - lastFrame) / 1000));
+    lastFrame = now;
+
+    // Faster idle generation: one particle roughly every 0.65–1.05 seconds.
+    if (now - lastIdleSpawn >= 650) {
+      lastIdleSpawn = now + rand(0, 400);
+      spawn(pointerX, pointerY, 0, 0, false);
+    }
+
+    ctx.clearRect(0, 0, width, height);
+
+    for (let i = particles.length - 1; i >= 0; i--) {
+      const p = particles[i];
+      p.age += dt;
+
+      if (p.age >= p.life) {
+        particles.splice(i, 1);
+        continue;
+      }
+
+      p.vy += p.gravity * dt;
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      p.rotation += p.spin * dt;
+
+      drawParticle(p);
+    }
+
+    rafId = requestAnimationFrame(frame);
+  }
+
+  // FRAME 추가: 「테마 꾸미기」에서 켜고 끌 수 있게 시작·정지를 나눴다
+  function start() {
+    if (running) return;
+    running = true;
+    document.body.appendChild(canvas);
+    resize();
+    window.addEventListener("resize", resize, { passive: true });
+    document.addEventListener("pointermove", onPointerMove, { capture: true, passive: true });
+    lastFrame = performance.now();
+    rafId = requestAnimationFrame(frame);
+  }
+
+  function stop() {
+    running = false;
+    cancelAnimationFrame(rafId);
+    window.removeEventListener("resize", resize);
+    document.removeEventListener("pointermove", onPointerMove, { capture: true });
+    particles.length = 0;
+    canvas.remove();
+  }
+
+  applySparkle = () => (settings.sparkle ? start() : stop());
+  applySparkle();
+  cleanups.push(stop);
 })();
 
 // ──────────────────────────────────────────────
