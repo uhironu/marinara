@@ -10,7 +10,8 @@
 // top-bar buttons or calling its own UI actions, and data is read through its API.
 // The only writes are the ones a person makes on purpose: user notes (hidden,
 // tagged lorebooks, see notes.js), lorebook-entry and preset-block switches and
-// the four preset sliders (books.js), and status / one-line note (plat.js).
+// the four preset sliders (books.js), status / one-line note (plat.js), and picture
+// presets (image style profiles, a chat's choice, clearing a connection's base prompt).
 
 const doc = document;
 const root = doc.documentElement;
@@ -429,6 +430,9 @@ function openSlip(opener, title, items, place) {
   if (place === "left") {
     slip.style.left = `${Math.max(8, box.left - size.width - 6)}px`;
     slip.style.top = `${Math.min(innerHeight - size.height - 8, box.top)}px`;
+  } else if (place === "down") {
+    slip.style.left = `${Math.min(innerWidth - size.width - 8, box.left)}px`;
+    slip.style.top = `${Math.max(8, Math.min(innerHeight - size.height - 8, box.bottom + 6))}px`;
   } else {
     slip.style.left = `${Math.min(innerWidth - size.width - 8, box.left)}px`;
     slip.style.top = `${Math.max(8, box.top - size.height - 6)}px`;
@@ -471,7 +475,7 @@ const TABS = [
   { id: "home", label: "홈", run: () => goHome() },
   { id: "chat", label: "대화", run: () => openChats() },
   { id: "library", label: "서재", slip: () => ["LIBRARY · 서재", LIBRARY.map(stockItem)] },
-  { id: "tools", label: "도구", slip: () => ["TOOLS · 도구", [...TOOLS.map(stockItem), "-", { label: "유저 노트", run: () => openNotes() }, { label: "API 영수증", run: () => openReceipt() }, { label: "테마 꾸미기", run: () => openThemeSlip(tabButtons.tools) }]] },
+  { id: "tools", label: "도구", slip: () => ["TOOLS · 도구", [...TOOLS.map(stockItem), "-", { label: "유저 노트", run: () => openNotes() }, { label: "그림 프리셋", run: () => openArt() }, { label: "API 영수증", run: () => openReceipt() }, { label: "테마 꾸미기", run: () => openThemeSlip(tabButtons.tools) }]] },
   { id: "settings", label: "설정", run: () => openStock("settings") },
 ];
 const tabButtons = {};
@@ -549,6 +553,7 @@ startButton.addEventListener("click", () =>
     stockItem("settings"),
     "-",
     { label: "유저 노트", run: () => openNotes() },
+    { label: "그림 프리셋", run: () => openArt() },
     { label: "API 영수증", run: () => openReceipt() },
     { label: "테마 꾸미기", run: () => openThemeSlip(startButton) },
   ]),
@@ -754,6 +759,7 @@ const headMeta = h("span", { class: "mf-chat-head__meta" });
 const chatHead = h("div", { class: "mf-ui mf-chat-head", "aria-hidden": "true" }, h("span", { class: "mf-chat-head__num", text: "II" }), headName, headMeta);
 cleanups.push(() => chatHead.remove());
 let headChatId = null;
+let artReady = false; // 그림 프리셋 구역(아래쪽)이 준비되기 전에 첫 화면을 그릴 수 있다
 
 function mountChatHead() {
   const area = doc.querySelector('[data-component="ChatArea.Roleplay"]');
@@ -763,6 +769,7 @@ function mountChatHead() {
     return;
   }
   if (chatHead.parentElement !== area) area.prepend(chatHead);
+  if (artReady) syncArtChip();
   if (headChatId === id) return;
   headChatId = id;
   headName.textContent = chatName(chats.find((chat) => chat.id === id));
@@ -795,7 +802,7 @@ function activeTab(screen) {
   if (panel && TOOLS.includes(panel)) return "tools";
   if (panel === "settings") return "settings";
   if (screen === "chat" || (screen === "home" && root.dataset.mfView === "chats")) return "chat";
-  if (screen === "home" && ["notes", "connections"].includes(root.dataset.mfView)) return "tools";
+  if (screen === "home" && ["notes", "connections", "art"].includes(root.dataset.mfView)) return "tools";
   if (screen === "home" && ["library", "lorebooks", "presets"].includes(root.dataset.mfView)) return "library";
   if (screen === "home") return "home";
   return null;
@@ -4352,6 +4359,367 @@ async function newCharacter() {
   }
 }
 
+// ── 그림 프리셋: NovelAI 베이스 프롬프트·네거티브를 이름 붙여 저장하고 대화마다 골라 쓴다.
+// 저장은 마리나라의 「이미지 스타일 프로필」(설정 › 이미지와 비디오)에 하고, 고르면 그 대화의 imageStyleProfileId만 바꾼다.
+// 그래서 그림을 그리는 서버가 대화별 프리셋을 직접 읽고, 연결은 하나만 있으면 된다. ──
+
+const ART_PREFIX = "mf-art-";
+const ART_ICON = ["M12 3a9 9 0 1 0 0 18c1.4 0 2-1 2-2s-.7-1.5-.7-2.5.9-1.5 2-1.5H18a3 3 0 0 0 3-3c0-5-4-9-9-9z", "M7.5 11.5h.01", "M10.5 7.5h.01", "M15 7.5h.01"];
+
+ENGINE.push("setSidebarWidth");
+
+/** 마리나라 화면 상태 저장소의 subscribe. 그 저장소의 action을 읽는 화면에서 바로 다음 훅에 들어 있다. */
+let uiSubscribe = null;
+function findUISubscribe(action) {
+  const host = doc.getElementById("root");
+  const key = host ? Object.keys(host).find((name) => name.startsWith("__reactContainer$")) : "";
+  const first = key ? host[key] : null;
+  const stack = first ? [first.stateNode?.current || first] : [];
+  let budget = 0;
+  while (stack.length && budget++ < 60000) {
+    const node = stack.pop();
+    for (let hook = node.memoizedState, index = 0; hook && typeof hook === "object" && index < 200; hook = hook.next, index += 1) {
+      const subscribe = hook.queue?.value === action && typeof hook.queue.getSnapshot === "function" ? hook.next?.memoizedState?.deps?.[0] : null;
+      if (typeof subscribe === "function") return subscribe;
+    }
+    if (node.sibling) stack.push(node.sibling);
+    if (node.child) stack.push(node.child);
+  }
+  return null;
+}
+
+/** 지금 화면 상태 전체. 목록 너비를 지금 값 그대로 다시 넣으면 화면은 그대로이고, 구독자가 상태를 받는다. */
+function grabUIState() {
+  const setWidth = engine("setSidebarWidth");
+  const width = Number(readUI().sidebarWidth);
+  if (!setWidth || !(width > 0)) return null;
+  uiSubscribe ??= findUISubscribe(setWidth);
+  if (!uiSubscribe) return null;
+  let state = null;
+  const off = uiSubscribe((next) => (state = next));
+  try {
+    setWidth(width);
+  } finally {
+    off?.();
+  }
+  return state;
+}
+
+const artProfiles = () => (Array.isArray(readUI().imageStyleProfiles?.profiles) ? readUI().imageStyleProfiles.profiles : []);
+const artPresets = () => artProfiles().filter((item) => String(item.id).startsWith(ART_PREFIX));
+const artDefault = () => artPresets().find((item) => item.id === readUI().imageStyleProfiles?.defaultProfileId) ?? null;
+
+/** change(지금 설정) → 새 설정. 마리나라의 저장 함수로 바꿔야 서버와 다른 기기까지 함께 바뀐다. */
+function saveArt(change) {
+  const state = grabUIState();
+  if (typeof state?.setImageStyleProfiles !== "function" || !Array.isArray(state.imageStyleProfiles?.profiles)) throw new Error("image style settings not reachable");
+  const next = change(state.imageStyleProfiles);
+  state.setImageStyleProfiles(next);
+  justSet.imageStyleProfiles = { value: next, until: Date.now() + 4000 };
+  rerenderArt();
+}
+
+function putArtPreset(preset, draft) {
+  const id = preset?.id ?? `${ART_PREFIX}${Date.now().toString(36)}${Math.random().toString(36).slice(2, 5)}`;
+  const base = {
+    baseStyle: "custom",
+    promptMode: "off", // 적은 그대로 보낸다 (태그 정리·중복 제거 없음)
+    styleText: "",
+    subjectTags: {},
+    rules: { dedupeStrength: "normal", preferTagsOverNarrative: false, preserveUserPhrases: true },
+    builtIn: false,
+  };
+  saveArt((now) => {
+    const old = now.profiles.find((item) => item.id === id);
+    const item = { ...base, ...old, id, name: draft.name, positiveTags: draft.positive, negativeTags: draft.negative };
+    return { ...now, profiles: old ? now.profiles.map((entry) => (entry.id === id ? item : entry)) : [...now.profiles, item] };
+  });
+  return id;
+}
+
+function deleteArtPreset(id) {
+  saveArt((now) => ({ defaultProfileId: now.defaultProfileId === id ? "auto" : now.defaultProfileId, profiles: now.profiles.filter((item) => item.id !== id) }));
+}
+
+const artIdOf = (chat) => String(chat?.metadata?.gameSetupConfig?.imageStyleProfileId || chat?.metadata?.imageStyleProfileId || "");
+const artUsed = (id) => chatsUsing((chat) => artIdOf(chat) === id);
+
+/** 이 대화에 보이는 이름: 고른 프리셋, 마리나라 스타일, 또는 기본. */
+function artNameOf(chat) {
+  const picked = artProfiles().find((item) => item.id === artIdOf(chat));
+  return picked?.name || (artDefault() ? `기본 · ${artDefault().name}` : "기본");
+}
+
+async function pickArt(chatId, id) {
+  const chat = chats.find((item) => item.id === chatId);
+  const setup = chat?.metadata?.gameSetupConfig;
+  // 게임은 시작할 때 고른 스타일이 먼저라서 그 값이 있으면 그것도 함께 바꾼다.
+  const patch = { imageStyleProfileId: id || null, ...(setup?.imageStyleProfileId ? { gameSetupConfig: { ...setup, imageStyleProfileId: id || null } } : {}) };
+  try {
+    await api(`/api/chats/${encodeURIComponent(chatId)}/metadata`, "PATCH", patch);
+    if (chat) chat.metadata = { ...chat.metadata, ...patch };
+    rerenderArt();
+    notice(id ? `이 대화의 그림 프리셋: ${artPresets().find((item) => item.id === id)?.name ?? ""}` : "이 대화는 기본 그림 설정을 써요.");
+  } catch (error) {
+    marinara.log.warn("MARINARA FRAME: could not change the picture preset", error);
+    notice("그림 프리셋을 바꾸지 못했어요.");
+  }
+}
+
+// 대화 머리띠의 「그림」 버튼
+const artChipName = h("b");
+const artChip = h("button", { type: "button", class: "mf-art-chip", title: "이 대화의 그림 프리셋 바꾸기", "aria-expanded": "false" }, svg(ART_ICON, 14), artChipName);
+chatHead.append(artChip);
+artChip.addEventListener("click", () => {
+  const chatId = readOpenChatId();
+  if (!chatId) return;
+  const now = artIdOf(chats.find((chat) => chat.id === chatId));
+  openSlip(
+    artChip,
+    "ART · 그림 프리셋",
+    [
+      { label: "기본", hint: now ? artDefault()?.name ?? "" : "사용 중", run: () => void pickArt(chatId, "") },
+      ...artPresets().map((item) => ({ label: item.name, hint: item.id === now ? "사용 중" : "", run: () => void pickArt(chatId, item.id) })),
+      "-",
+      { label: "+ 새 프리셋", run: () => openArtEditor(null, { chatId }) },
+      { label: "프리셋 관리", run: () => openArt() },
+    ],
+    "down",
+  );
+});
+function syncArtChip() {
+  const name = artNameOf(chats.find((chat) => chat.id === readOpenChatId()));
+  if (artChipName.textContent !== name) artChipName.textContent = name;
+}
+artReady = true;
+syncArtChip();
+
+// 채팅 설정 › 그림 프리셋 (휴대폰에서는 머리띠가 없어서 여기서 고른다)
+function chatArtBlock(chatId) {
+  const now = artIdOf(chats.find((chat) => chat.id === chatId));
+  const row = (id, name, text, preset) =>
+    h(
+      "div",
+      { class: `mf-cs-note mf-art-row${now === id ? " mf-cs-note--on" : ""}` },
+      h(
+        "button",
+        { type: "button", class: "mf-art-row__pick", "aria-pressed": String(now === id), onClick: () => void pickArt(chatId, id) },
+        h("i", { class: "mf-art-row__dot", "aria-hidden": "true" }),
+        h("span", { class: "mf-cs-note__body" }, h("b", { text: name }), h("small", { text })),
+      ),
+      preset ? h("button", { type: "button", class: "mf-note-ed__icon", title: "고치기", "aria-label": `${name} 고치기`, onClick: () => openArtEditor(preset) }, svg(PEN, 15)) : null,
+    );
+  return h(
+    "div",
+    { class: "mf-cs-notes" },
+    h("div", { class: "mf-cs-notes__head" }, h("b", { text: "이 대화의 그림 프리셋" }), h("span", { class: "mf-note-ed__gap" }), h("button", { type: "button", class: "mf-cs-notes__new", text: "+ 새 프리셋", onClick: () => openArtEditor(null, { chatId }) })),
+    row("", "기본", artDefault() ? `${artDefault().name} 프리셋을 써요` : "프리셋 없이 연결에 적힌 대로 그려요"),
+    artPresets().map((item) => row(item.id, item.name, lineOf(item.positiveTags, "베이스 프롬프트가 비어 있어요."), item)),
+    h("button", { type: "button", class: "mf-cs-notes__all", text: "그림 프리셋 전체 관리 ›", onClick: () => openArt() }),
+  );
+}
+
+// 「그림 프리셋」 쪽
+const arCount = h("span", { class: "mf-cl__count" });
+const arList = h("div", { class: "mf-un__list" });
+const arMove = h("div", { class: "mf-art-move" });
+const arInner = h(
+  "div",
+  { class: "mf-home__inner mf-cl mf-un", hidden: true },
+  h(
+    "div",
+    { class: "mf-p-head mf-cl__head" },
+    h("div", { class: "mf-cl__title" }, h("h1", { class: "mf-p-head__title", text: "ART PRESETS" }), arCount),
+    h("span", { class: "mf-un__spacer" }),
+    h("button", { type: "button", class: "mf-btn mf-btn--primary mf-p-new", text: "+ 새 프리셋", onClick: () => openArtEditor(null) }),
+  ),
+  h("p", { class: "mf-un__lead", text: "그림에 붙는 베이스 프롬프트와 네거티브를 저장해 두고, 대화 화면 위의 「그림」 버튼이나 채팅 설정 › 그림 프리셋에서 바꿔 끼워요. 연결은 하나만 있으면 돼요. ★은 프리셋을 고르지 않은 대화에 쓰는 기본이에요." }),
+  arList,
+  arMove,
+);
+home.append(arInner);
+views.art = arInner;
+
+function openArt() {
+  showView("art");
+  renderArtPage();
+  void Promise.all([loadConnections(), loadChats()]).then(renderArtPage);
+}
+
+function rerenderArt() {
+  renderArtPage();
+  renderNotesSection();
+  syncArtChip();
+}
+
+function artParams(conn) {
+  try {
+    const params = typeof conn?.defaultParameters === "string" ? JSON.parse(conn.defaultParameters) : conn?.defaultParameters;
+    return params && typeof params === "object" ? params : {};
+  } catch {
+    return {};
+  }
+}
+/** 베이스 프롬프트가 적혀 있는 NovelAI 연결들. */
+const artConnections = () =>
+  connections
+    .map((conn) => {
+      const nai = conn.provider === "image_generation" ? artParams(conn).imageGeneration?.novelai : null;
+      return { conn, positive: String(nai?.promptPrefix ?? "").trim(), negative: String(nai?.negativePromptPrefix ?? "").trim() };
+    })
+    .filter((item) => item.positive || item.negative);
+
+function setArtDefault(preset) {
+  const on = artDefault()?.id === preset.id;
+  try {
+    saveArt((now) => ({ ...now, defaultProfileId: on ? "auto" : preset.id }));
+    notice(on ? "기본 프리셋을 해제했어요." : `${preset.name} 프리셋을 기본으로 써요.`);
+  } catch (error) {
+    artFailed(error);
+  }
+}
+
+function artFailed(error) {
+  marinara.log.warn("MARINARA FRAME: could not save a picture preset", error);
+  notice("저장하지 못했어요. 마리나라를 새로고침한 뒤 다시 해 보세요.");
+}
+
+async function clearArtBase(item) {
+  if (!confirm(`'${item.conn.name}' 연결에 적힌 베이스 프롬프트와 네거티브를 비울까요?\n같은 내용이 프리셋에 저장되어 있어요. 이 연결을 쓰는 대화는 프리셋을 골라야 그 그림체로 그려져요.`)) return;
+  try {
+    const path = `/api/connections/${encodeURIComponent(item.conn.id)}`;
+    const params = artParams(await api(path)); // 그 사이 바뀐 값을 덮지 않게 새로 읽는다
+    const image = params.imageGeneration;
+    if (!image?.novelai) throw new Error("no NovelAI defaults");
+    await api(`${path}/default-parameters`, "PUT", { ...params, imageGeneration: { ...image, novelai: { ...image.novelai, promptPrefix: "", negativePromptPrefix: "" } } });
+    await loadConnections();
+    renderArtPage();
+    notice("연결의 베이스 프롬프트를 비웠어요.");
+  } catch (error) {
+    marinara.log.warn("MARINARA FRAME: could not clear a base prompt", error);
+    notice("연결을 바꾸지 못했어요.");
+  }
+}
+
+function renderArtPage() {
+  if (viewOpen !== "art") return;
+  const all = artPresets();
+  arCount.textContent = `프리셋 ${all.length}개`;
+  arList.replaceChildren(
+    ...(all.length
+      ? all.map((item) => {
+          const main = artDefault()?.id === item.id;
+          const used = artUsed(item.id);
+          return h(
+            "article",
+            { class: `mf-un-card${main ? " mf-un-card--on" : ""}` },
+            h(
+              "button",
+              { type: "button", class: "mf-un-card__main", onClick: () => openArtEditor(item) },
+              h("span", { class: "mf-un-card__scope", text: [main ? "기본" : "", used ? `대화 ${used}곳에서 쓰는 중` : main ? "" : "아직 쓰는 대화 없음"].filter(Boolean).join(" · ") }),
+              h("span", { class: "mf-un-card__head" }, h("b", { text: item.name })),
+              h("span", { class: "mf-un-card__text", text: lineOf(item.positiveTags, "베이스 프롬프트가 비어 있어요.") }),
+              h("small", { class: "mf-un-card__meta mf-art-neg", text: `네거티브: ${lineOf(item.negativeTags, "없음")}` }),
+            ),
+            h(
+              "span",
+              { class: "mf-un-card__tools" },
+              h("button", { type: "button", class: "mf-note-ed__icon", title: main ? "기본에서 빼기" : "기본으로 쓰기", "aria-pressed": String(main), "aria-label": `${item.name} 기본으로 쓰기`, onClick: () => setArtDefault(item) }, main ? "★" : "☆"),
+              h("button", { type: "button", class: "mf-note-ed__icon", title: "고치기", "aria-label": `${item.name} 고치기`, onClick: () => openArtEditor(item) }, svg(PEN, 15)),
+            ),
+          );
+        })
+      : [h("p", { class: "mf-cl__empty", text: "아직 프리셋이 없어요. + 새 프리셋으로 만들거나, 아래에서 연결에 적어 둔 프롬프트를 옮겨 오세요." })]),
+  );
+  const from = artConnections();
+  arMove.hidden = !from.length;
+  arMove.replaceChildren(
+    h("h2", { text: "연결에서 옮겨 오기" }),
+    h("p", { text: "연결에 적힌 베이스 프롬프트는 프리셋과 함께 붙어요. 프리셋으로 저장한 뒤, 계속 쓸 연결 하나는 비워 주세요." }),
+    ...from.map((item) => {
+      const saved = all.some((preset) => preset.positiveTags.trim() === item.positive && preset.negativeTags.trim() === item.negative);
+      return h(
+        "div",
+        { class: "mf-art-move__row" },
+        h("span", null, h("b", { text: item.conn.name || "이름 없는 연결" }), h("small", { text: lineOf(item.positive, `네거티브: ${item.negative}`) })),
+        saved
+          ? h("button", { type: "button", class: "mf-btn", text: "연결에서 지우기", onClick: () => void clearArtBase(item) })
+          : h("button", { type: "button", class: "mf-btn mf-btn--primary", text: "프리셋으로 저장", onClick: () => {
+              try {
+                putArtPreset(null, { name: String(item.conn.name || "이름 없는 프리셋").slice(0, 80), positive: item.positive, negative: item.negative });
+                notice("프리셋으로 저장했어요.");
+              } catch (error) {
+                artFailed(error);
+              }
+            } }),
+      );
+    }),
+  );
+}
+
+function openArtEditor(preset, options = {}) {
+  editorOpen?.close();
+  const name = h("input", { type: "text", class: "mf-note-ed__title", maxlength: "80", placeholder: "예: 수채화풍", "aria-label": "프리셋 이름" });
+  const positive = h("textarea", { class: "mf-note-ed__area mf-art-ed__area", rows: "6", placeholder: "예: artist:…, year 2024, very aesthetic", "aria-label": "베이스 프롬프트" });
+  const negative = h("textarea", { class: "mf-note-ed__area mf-art-ed__area", rows: "4", placeholder: "예: lowres, bad hands, text", "aria-label": "네거티브 프롬프트" });
+  name.value = preset?.name ?? "";
+  positive.value = preset?.positiveTags ?? "";
+  negative.value = preset?.negativeTags ?? "";
+  const close = () => {
+    backdrop.remove();
+    doc.removeEventListener("keydown", onKey, true);
+    editorOpen = null;
+  };
+  const onKey = (event) => {
+    if (event.key !== "Escape") return;
+    event.stopImmediatePropagation();
+    close();
+  };
+  const save = () => {
+    try {
+      const id = putArtPreset(preset, { name: name.value.trim() || "이름 없는 프리셋", positive: positive.value.trim(), negative: negative.value.trim() });
+      close();
+      if (!preset && options.chatId) void pickArt(options.chatId, id);
+      else notice("그림 프리셋을 저장했어요.");
+    } catch (error) {
+      artFailed(error);
+    }
+  };
+  const remove = () => {
+    const used = artUsed(preset.id);
+    if (!confirm(`'${preset.name}' 프리셋을 지울까요? 지우면 되돌릴 수 없어요.${used ? `\n쓰고 있던 대화 ${used}곳은 기본으로 돌아가요.` : ""}`)) return;
+    try {
+      deleteArtPreset(preset.id);
+      close();
+      notice("프리셋을 지웠어요.");
+    } catch (error) {
+      artFailed(error);
+    }
+  };
+  const title = preset ? "그림 프리셋 고치기" : "새 그림 프리셋";
+  const box = h(
+    "div",
+    { class: "mf-note-ed", role: "dialog", "aria-modal": "true", "aria-label": title },
+    h("header", { class: "mf-note-ed__head" }, h("b", { text: title }), h("button", { type: "button", class: "mf-note-ed__x", "aria-label": "닫기", text: "✕", onClick: close })),
+    h("label", { class: "mf-note-ed__field" }, h("span", { text: "이름" }), name),
+    h("label", { class: "mf-note-ed__field" }, h("span", null, "베이스 프롬프트 ", h("em", { text: "장면 프롬프트 앞에 적은 그대로 붙어요" })), positive),
+    h("label", { class: "mf-note-ed__field" }, h("span", { text: "네거티브 프롬프트" }), negative),
+    h(
+      "footer",
+      { class: "mf-note-ed__foot" },
+      preset ? h("button", { type: "button", class: "mf-note-ed__delete", text: "지우기", onClick: remove }) : null,
+      h("span", { class: "mf-note-ed__gap" }),
+      h("button", { type: "button", class: "mf-btn", text: "취소", onClick: close }),
+      h("button", { type: "button", class: "mf-btn mf-btn--primary", text: "저장", onClick: save }),
+    ),
+  );
+  const backdrop = h("div", { class: "mf-note-ed__backdrop", onMousedown: (event) => event.target === backdrop && close() }, box);
+  ui.append(backdrop);
+  doc.addEventListener("keydown", onKey, true);
+  editorOpen = { close };
+  name.focus();
+}
+
 // ── Chat settings window: first a grouped list of sections (like a settings
 // page), then one section at a time with a way back. Marinara's own sections
 // are opened and closed with their own toggles; nothing inside them changes.
@@ -4361,7 +4729,7 @@ const CS_GROUPS = [
   ["기본", ["__profile", "chat-name", "connection", "prompt-preset", "prompt", "persona", "characters"]],
   ["세계와 연출", ["lorebooks", "__notes", "author-notes", "notes", "chat-variables", "background", "gallery", "card-theming"]],
   ["기억", ["chat-summary", "automatic-summarization", "memory-recall", "active-context"]],
-  ["도우미", ["agents", "agent-activity", "autonomous-messaging", "function-calling", "translation", "impersonate"]],
+  ["도우미", ["agents", "__art", "agent-activity", "autonomous-messaging", "function-calling", "translation", "impersonate"]],
   ["이야기 관리", ["message-search", "chat-branches", "connected-chats", "group-chat", "party", "widgets", "scoped-regex", "multiplayer"]],
   ["고급", ["advanced-parameters"]],
 ];
@@ -4375,6 +4743,7 @@ const CS_INFO = {
   characters: ["캐릭터", "함께하는 캐릭터와 순서", "◑"],
   lorebooks: ["로어북", "이 이야기에 켜는 세계 설정", "❏"],
   __notes: ["유저 노트", "AI에게 늘 붙는 메모, 이야기마다 켜고 끄기", "✎"],
+  __art: ["그림 프리셋", "삽화에 붙는 베이스 프롬프트·네거티브", "✿"],
   "author-notes": ["이 이야기만의 노트", "이 채팅에만 쓰는 작가 노트", "✐"],
   notes: ["메모", "이 대화에 남겨 두는 메모", "✐"],
   "chat-variables": ["채팅 변수", "매크로에 쓰는 이 이야기의 값", "#"],
@@ -4475,6 +4844,7 @@ function renderCsIndex(win, force) {
       .map((base) => {
         if (base === "__profile") return hasProfile ? row("__profile") : null;
         if (base === "__notes") return row("__notes");
+        if (base === "__art") return row("__art");
         const item = byBase.get(base);
         if (!item || used.has(item.id)) return null;
         used.add(item.id);
@@ -4511,6 +4881,7 @@ function openCsPage(id) {
   }
   setCsPage(win, id);
   if (id === "__notes") void loadNotes().then(renderNotesSection);
+  if (id === "__art") void loadChats().then(renderNotesSection);
 }
 
 function closeCsPage() {
@@ -4521,6 +4892,14 @@ function closeCsPage() {
 }
 
 function renderNotesSection() {
+  if (cs.page === "__art" && cs.win) {
+    const chatId = readOpenChatId();
+    csNotes.replaceChildren(
+      h("p", { class: "mf-cs-notes__lead", text: "고른 프리셋의 베이스 프롬프트와 네거티브가 이 대화의 삽화에 붙어요." }),
+      chatId ? chatArtBlock(chatId) : h("p", { class: "mf-cs-notes__empty", text: "채팅을 연 뒤에 고를 수 있어요." }),
+    );
+    return;
+  }
   if (cs.page !== "__notes" || !cs.win) {
     csNotes.replaceChildren();
     return;
@@ -4814,6 +5193,7 @@ function renderMy() {
       row("프리셋", "말투 지침서", () => openStockPanel("presets")),
       row("로어북", "설정집", () => openStockPanel("lorebooks")),
       row("유저 노트", "AI에게 늘 붙는 메모", () => { closePhonePage(); openNotes(); }),
+      row("그림 프리셋", "베이스 프롬프트 · 네거티브", () => { closePhonePage(); openArt(); }),
       row("API 영수증", "사용액 · 크레딧", () => { closePhonePage(); openReceipt(); }),
       row("에이전트", "도우미", () => openStockPanel("agents")),
       row("테마 꾸미기", settings.palette === "theme" ? "내 테마 색" : "코랄", (event) => openThemeSlip(event.currentTarget)),
