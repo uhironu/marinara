@@ -450,9 +450,7 @@ listen(doc, "keydown", (event) => {
   if (event.key === "Escape" && slips.length) closeSlips();
 });
 
-// Lorebooks and presets open the theme's easy pages; their Marinara editors are one click away there.
-const EASY = { connections: () => openConnections() };
-const stockItem = (key) => ({ label: STOCK[key].label, run: () => (EASY[key] ? EASY[key]() : openStock(key)) });
+const stockItem = (key) => ({ label: STOCK[key].label, run: () => openStock(key) });
 
 function openThemeSlip(opener) {
   openSlip(
@@ -630,7 +628,7 @@ const home = h(
       recentList,
       chapter(2, "서재", () => openStock("characters")),
       chips(LIBRARY),
-      chapter(3, "도구", () => openConnections()),
+      chapter(3, "도구", () => openStock("connections")),
       chips([...TOOLS, "settings"]),
     ),
     h(
@@ -802,7 +800,7 @@ function activeTab(screen) {
   if (panel && TOOLS.includes(panel)) return "tools";
   if (panel === "settings") return "settings";
   if (screen === "chat" || (screen === "home" && root.dataset.mfView === "chats")) return "chat";
-  if (screen === "home" && ["notes", "connections", "art"].includes(root.dataset.mfView)) return "tools";
+  if (screen === "home" && ["notes", "art"].includes(root.dataset.mfView)) return "tools";
   if (screen === "home" && ["library", "lorebooks", "presets"].includes(root.dataset.mfView)) return "library";
   if (screen === "home") return "home";
   return null;
@@ -3572,7 +3570,7 @@ const plain = (text, fallback) => lineOf(String(text ?? "").replace(/[*_~`#>]+/g
 
 const chatsUsing = (test) => chats.filter(test).length;
 
-/** The page inside a view (one lorebook, preset or connection) shows on its own; the list hides. */
+/** The page inside a view (one lorebook or preset) shows on its own; the list hides. */
 function setSub(inner, id) {
   inner.dataset.mfMode = id ? "detail" : "list";
   if (root.dataset.mfView !== inner.dataset.mfName) return;
@@ -4010,84 +4008,8 @@ function renderPresetDetail(preset) {
   ].filter(Boolean));
 }
 
-// ── Easy connections page (inside the home, like the lorebooks): every AI connection
-// as a card with its model and what it is used for, a page per connection, and a
-// check that it answers. Keys and everything else are changed in Marinara's editor. ──
-
-ENGINE.push("openConnectionDetail");
-
-const PLUG = ["M9 3v5", "M15 3v5", "M7 8h10v3a5 5 0 0 1-10 0z", "M12 16v5"];
-
-const PROVIDERS = {
-  openai: "OpenAI",
-  openai_chatgpt: "ChatGPT",
-  anthropic: "Anthropic",
-  claude_subscription: "Claude 구독",
-  grok_subscription: "Grok 구독",
-  google: "Google Gemini",
-  google_vertex: "Vertex AI",
-  mistral: "Mistral",
-  cohere: "Cohere",
-  openrouter: "OpenRouter",
-  nanogpt: "NanoGPT",
-  xai: "xAI",
-  arli: "Arli AI",
-  zai: "Z.AI",
-  custom: "직접 연결",
-  image_generation: "그림 만들기",
-  video_generation: "영상 만들기",
-  audio: "소리",
-  decision: "자동 고르기",
-};
-const CONN_KINDS = [
-  ["all", "전체", () => true],
-  ["chat", "대화", (conn) => connKind(conn) === "chat"],
-  ["media", "그림 · 영상 · 소리", (conn) => connKind(conn) === "media"],
-];
-const connKind = (conn) => (["image_generation", "video_generation", "audio"].includes(conn.provider) ? "media" : "chat");
-const providerName = (conn) => PROVIDERS[conn.provider] || conn.provider || "알 수 없음";
-/** Two letters for the card tile, drawn in the theme's colors. */
-function monogram(conn) {
-  const name = providerName(conn);
-  const caps = name.match(/[A-Z]/g) ?? [];
-  if (caps.length >= 2) return caps.slice(0, 2).join("");
-  return name.replace(/[^A-Za-z가-힣]/g, "").slice(0, 2) || "AI";
-}
-const hostOf = (url) => {
-  try {
-    return new URL(url).host;
-  } catch {
-    return "";
-  }
-};
-const flag = (value) => value === true || value === "true";
-
-function connRoles(conn) {
-  return [flag(conn.isDefault) && "기본 대화", flag(conn.fallbackForMain) && "대신 쓰기", flag(conn.useForRandom) && "랜덤에 씀", flag(conn.defaultForAgents) && "에이전트 기본", flag(conn.fallbackForAgents) && "에이전트 대신"].filter(Boolean);
-}
-
-const cnState = { filter: "all", pick: null, find: "", sort: "name", tests: new Map() };
-const cnCount = h("span", { class: "mf-cl__count" });
-const cnFilters = h("div", { class: "mf-cl__modes", role: "tablist", "aria-label": "연결 종류" });
-const cnList = h("div", { class: "mf-bk__list" });
-const cnDetail = h("section", { class: "mf-bk__detail", "aria-label": "연결 내용" });
-const cnInner = h(
-  "div",
-  { class: "mf-home__inner mf-cl mf-bk mf-cn", "data-mf-name": "connections", "data-mf-mode": "list", hidden: true },
-  h(
-    "div",
-    { class: "mf-p-head mf-cl__head" },
-    h("div", { class: "mf-cl__title" }, h("h1", { class: "mf-p-head__title", text: "CONNECTIONS" }), cnCount),
-    h("span", { class: "mf-un__spacer" }),
-    h("button", { type: "button", class: "mf-btn mf-p-new", text: "+ 새 연결", onClick: () => void newConnection() }),
-  ),
-  h("p", { class: "mf-bk__lead" }, leadIcon(PLUG), "연결은 AI와 이어 주는 ", h("b", { text: "전화선" }), "이에요. 어떤 모델과 이야기할지, 어디로 보낼지 정해요."),
-  h("div", { class: "mf-cl__bar mf-bk__bar" }, cnFilters),
-  listTools("연결 이름, 모델 찾기", [["name", "이름순"], ["recent", "최근 고친 순"], ["used", "많이 쓰는 순"]], cnState, () => renderConnections()),
-  h("div", { class: "mf-bk__body" }, cnList, cnDetail),
-);
-home.append(cnInner);
-views.connections = cnInner;
+// ── 연결 목록: 마리나라 원래 연결 화면(정렬 · 폴더 · 검색)을 그대로 쓴다.
+// 아래 목록은 그림 프리셋 쪽이 「연결에서 옮겨 오기」에 쓴다. ──
 
 let connections = [];
 async function loadConnections() {
@@ -4097,137 +4019,6 @@ async function loadConnections() {
   } catch (error) {
     marinara.log.warn("MARINARA FRAME: could not read connections", error);
   }
-}
-
-function openConnections() {
-  showView("connections");
-  cnState.pick = null;
-  renderConnections();
-  void Promise.all([loadConnections(), loadChats()]).then(renderConnections);
-}
-
-function showConnection(id) {
-  cnState.pick = id;
-  renderConnections();
-  toTop();
-}
-
-async function newConnection() {
-  const openModal = await engineSoon("openModal");
-  if (openModal) openModal("create-connection");
-  else {
-    hideView();
-    openStock("connections");
-  }
-}
-
-function editConnection(id) {
-  const open = engine("openConnectionDetail");
-  hideView();
-  if (open) {
-    engine("closeRightPanel")?.();
-    open(id);
-    marinara.setTimeout(refresh, 150);
-  } else openStock("connections");
-}
-
-async function testConnection(conn) {
-  cnState.tests.set(conn.id, { busy: true });
-  renderConnections();
-  try {
-    const result = await api(`/api/connections/${encodeURIComponent(conn.id)}/test`, "POST", {});
-    cnState.tests.set(conn.id, { ok: !!result?.success, ms: result?.latencyMs, message: result?.message });
-  } catch (error) {
-    cnState.tests.set(conn.id, { ok: false, message: error?.message });
-  }
-  renderConnections();
-}
-
-const usedBy = (conn) => chatsUsing((chat) => chat.connectionId === conn.id);
-const contextLabel = (n) => (Number(n) >= 1000 ? `${Math.round(Number(n) / 1000).toLocaleString("ko-KR")}k 토큰` : "");
-
-function renderConnections() {
-  if (viewOpen !== "connections") return;
-  cnCount.textContent = `연결 ${connections.length}`;
-  cnFilters.replaceChildren(
-    ...CONN_KINDS.map(([id, label, test]) =>
-      h("button", { type: "button", role: "tab", class: "mf-cl__mode", "aria-selected": String(cnState.filter === id), onClick: () => { cnState.filter = id; renderConnections(); } }, label, h("em", { text: String(connections.filter(test).length) })),
-    ),
-  );
-  const sorter = cnState.sort === "recent" ? byRecent : cnState.sort === "used" ? (x, y) => usedBy(y) - usedBy(x) || byName(x, y) : byName;
-  const shown = connections
-    .filter(CONN_KINDS.find(([id]) => id === cnState.filter)[2])
-    .filter((conn) => !cnState.find || [conn.name, conn.model, providerName(conn)].some((text) => String(text ?? "").toLowerCase().includes(cnState.find)))
-    .sort(sorter);
-  const conn = connections.find((item) => item.id === cnState.pick) ?? null;
-  if (cnState.pick && !conn && connections.length) cnState.pick = null;
-  setSub(cnInner, cnState.pick);
-  cnList.replaceChildren(
-    ...(shown.length
-      ? shown.map((item) => {
-          const roles = connRoles(item);
-          const used = usedBy(item);
-          return h(
-            "button",
-            { type: "button", class: `mf-bk-item mf-bk-item--card mf-cn-card${roles.length || used ? " mf-bk-item--all" : ""}`, onClick: () => showConnection(item.id) },
-            h("span", { class: "mf-bk-item__icon mf-cn-tile", "aria-hidden": "true", text: monogram(item) }),
-            h(
-              "span",
-              { class: "mf-bk-item__text" },
-              h("b", { text: item.name || "이름 없는 연결" }),
-              h("small", { class: "mf-bk-item__scope", text: roles[0] ?? (used ? `대화 ${used}곳에서 쓰는 중` : providerName(item)) }),
-              h("small", { text: [roles.length ? providerName(item) : "", item.model].filter(Boolean).join(" · ") || "모델을 아직 안 골랐어요" }),
-            ),
-          );
-        })
-      : [h("p", { class: "mf-cl__empty", text: connections.length ? "찾은 연결이 없어요." : "아직 연결이 없어요. + 새 연결로 AI를 이어 보세요." })]),
-  );
-  renderConnectionDetail(conn);
-}
-
-function renderConnectionDetail(conn) {
-  if (!conn) {
-    cnDetail.replaceChildren();
-    return;
-  }
-  const roles = connRoles(conn);
-  const used = usedBy(conn);
-  const test = cnState.tests.get(conn.id);
-  const fact = (label, value) => (value ? h("div", { class: "mf-cn-fact" }, h("dt", { text: label }), h("dd", { text: value })) : null);
-  cnDetail.replaceChildren(
-    ...[
-      backLink("연결 목록", () => showConnection(null)),
-      h(
-        "header",
-        { class: "mf-bk-head" },
-        h("span", { class: "mf-bk-head__icon mf-cn-tile", "aria-hidden": "true", text: monogram(conn) }),
-        h("span", { class: "mf-bk-head__text" }, h("h2", { text: conn.name || "이름 없는 연결" }), h("small", { text: [providerName(conn), conn.model].filter(Boolean).join(" · ") })),
-        h("button", { type: "button", class: "mf-btn", text: "Marinara에서 고치기", onClick: () => editConnection(conn.id) }),
-      ),
-      roles.length ? h("div", { class: "mf-cn-roles" }, roles.map((role) => h("span", { class: "mf-bk-key mf-bk-key--always", text: role }))) : null,
-      h(
-        "dl",
-        { class: "mf-cn-facts" },
-        fact("모델", conn.model || "아직 안 골랐어요"),
-        fact("보내는 곳", hostOf(conn.baseUrl)),
-        fact("기억하는 양", contextLabel(conn.maxContext)),
-        fact("쓰는 대화", used ? `${used}곳` : "아직 없어요"),
-        fact("고친 날", conn.updatedAt ? new Date(conn.updatedAt).toLocaleDateString("ko-KR") : ""),
-      ),
-      h(
-        "div",
-        { class: "mf-cn-test" },
-        h("button", { type: "button", class: "mf-btn mf-btn--primary", disabled: !!test?.busy, text: test?.busy ? "확인하는 중…" : "연결 확인", onClick: () => void testConnection(conn) }),
-        test && !test.busy
-          ? h("span", {
-              class: `mf-cn-test__result${test.ok ? " mf-cn-test__result--ok" : ""}`,
-              text: test.ok ? `✓ 잘 이어져요${test.ms ? ` (${(test.ms / 1000).toFixed(1)}초)` : ""}` : `✕ 이어지지 않아요${test.message ? `: ${clip(test.message, 120)}` : ""}`,
-            })
-          : h("span", { class: "mf-cn-test__hint", text: "AI에게 짧게 말을 걸어 답이 오는지 봐요." }),
-      ),
-      h("p", { class: "mf-bk-foot" }, "API 키, 모델 바꾸기, 세부 값은 ", h("button", { type: "button", class: "mf-bk-link", text: "Marinara 편집기", onClick: () => editConnection(conn.id) }), "에서 고쳐요. 키는 이 테마가 읽지 않아요."),
-    ].filter(Boolean),
-  );
 }
 
 // ── Character library page (inside the home): tag chips, sort, the characters
@@ -5189,7 +4980,7 @@ function renderMy() {
     h(
       "div",
       { class: "mf-my__card mf-my__rows" },
-      row("연결", "AI 모델", () => { closePhonePage(); openConnections(); }),
+      row("연결", "AI 모델", () => openStockPanel("connections")),
       row("프리셋", "말투 지침서", () => openStockPanel("presets")),
       row("로어북", "설정집", () => openStockPanel("lorebooks")),
       row("유저 노트", "AI에게 늘 붙는 메모", () => { closePhonePage(); openNotes(); }),
@@ -5311,9 +5102,9 @@ marinara.setInterval(() => {
 // and steps back through a short trail of them. ──
 
 const BACK = { trail: [], cur: null, pending: null, sampling: false, armed: false, ownPops: 0, otherPops: 0, restoring: false };
-const BACK_VIEWS = { chats: () => openChats(), notes: () => openNotes(), lorebooks: () => openLorebooks(), presets: () => openPresets(), library: () => openLibrary(), connections: () => openConnections() };
-/** Pages inside a view (one lorebook, one preset, one connection), shown by id. */
-const BACK_SUBS = { lorebooks: (id) => showLorebook(id), presets: (id) => void showPreset(id), connections: (id) => showConnection(id) };
+const BACK_VIEWS = { chats: () => openChats(), notes: () => openNotes(), lorebooks: () => openLorebooks(), presets: () => openPresets(), library: () => openLibrary() };
+/** Pages inside a view (one lorebook, one preset), shown by id. */
+const BACK_SUBS = { lorebooks: (id) => showLorebook(id), presets: (id) => void showPreset(id) };
 
 function screenNow() {
   const chat = readOpenChatId();
@@ -5471,11 +5262,13 @@ if (history.state?.mfBack) BACK.armed = true;
 trackScreen.ready = true;
 trackScreen();
 
-// 메뉴 패널(RightPanelDesktop)에서 항목을 눌러 편집 창이 열릴 때 패널을 자동으로 닫음 (캐릭터·페르소나·로어북·프리셋·연결·에이전트 공통)
+// 메뉴 패널(RightPanelDesktop)에서 항목을 눌러 편집 창이 열릴 때 패널을 자동으로 닫음 (캐릭터·페르소나·로어북·프리셋·에이전트 공통)
 listen(doc, "click", (event) => {
   const target = event.target instanceof Element ? event.target : null;
   const desktopPanel = target?.closest('[data-component="RightPanelDesktop"]');
   if (!desktopPanel) return;
+  // 연결은 모델을 눌러도 편집 창이 목록 위에 따로 떠서, 목록을 닫지 않는다.
+  if (target.closest("[data-connections-panel]")) return;
   // Layer 1용 클릭 시각 기록 (헤더 닫기/검색/탭/스위치/폴더 조작 제외)
   if (!target.closest('.mari-right-panel-header, [role="tablist"], [role="switch"], [role="checkbox"], [data-settings-switch-track], input, select, textarea, [data-folder-drag-handle]')) {
     lastPanelClick = { at: Date.now(), screen: currentScreen() };
