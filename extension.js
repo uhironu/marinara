@@ -5904,7 +5904,7 @@ marinara.setInterval(() => {
 // and steps back through a short trail of them. ──
 
 const BACK = { trail: [], cur: null, pending: null, sampling: false, armed: false, ownPops: 0, otherPops: 0, restoring: false };
-const BACK_VIEWS = { chats: () => openChats(), notes: () => openNotes(), trash: () => openTrash(), lorebooks: () => openLorebooks(), presets: () => openPresets(), library: () => openLibrary(), connections: () => openConnections() };
+const BACK_VIEWS = { chats: () => openChats(), notes: () => openNotes(), lorebooks: () => openLorebooks(), presets: () => openPresets(), library: () => openLibrary(), connections: () => openConnections() };
 /** Pages inside a view (one lorebook, one preset, one connection), shown by id. */
 const BACK_SUBS = { lorebooks: (id) => showLorebook(id), presets: (id) => void showPreset(id), connections: (id) => showConnection(id) };
 
@@ -5920,6 +5920,7 @@ function screenNow() {
     phone: phonePage || null,
   };
 }
+BACK_VIEWS.trash = () => openTrash();
 const screenKey = (s) => (s ? [s.chat, s.view, s.sub, s.panel, s.viewer, s.phone].map((v) => v || "").join("|") : "");
 
 /** Called whenever the screen may have changed. Marinara's page changes all the time,
