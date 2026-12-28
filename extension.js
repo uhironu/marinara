@@ -121,6 +121,42 @@ const bodyHub = (() => {
   return { subscribe };
 })();
 
+// 화면을 한 번 그린 직후에 돌린다. 화면이 막 바뀐 순간에 위치·크기를 읽으면 그 자리에서 문서 전체를 다시 계산하느라 멈추는데,
+// 그린 직후에는 계산이 이미 끝나 있어 거의 공짜다. 같은 때에 돌 일은 한 번에 모아서 돌린다.
+const afterPaint = (() => {
+  const waiting = new Set();
+  let queued = false;
+  let disposed = false;
+  function flush() {
+    if (!queued) return;
+    queued = false;
+    const jobs = [...waiting];
+    waiting.clear();
+    if (disposed) return;
+    for (const job of jobs) {
+      try {
+        job();
+      } catch (error) {
+        marinara.log.warn("MARINARA FRAME: refresh failed", error);
+      }
+    }
+  }
+  cleanups.push(() => {
+    disposed = true;
+    waiting.clear();
+  });
+  return (job) => {
+    waiting.add(job);
+    if (queued) return;
+    queued = true;
+    const spare = setTimeout(flush, 300); // 탭이 가려져 있으면 화면을 그리지 않으므로 시간으로도 깨운다
+    requestAnimationFrame(() => setTimeout(() => {
+      clearTimeout(spare);
+      flush();
+    }, 0));
+  };
+})();
+
 // ── 느려짐 진단 (기본은 꺼짐) ──
 // 개발자 도구(F12) 콘솔에서 localStorage.setItem("mf-perf", "1") 를 입력하고 새로고침하면, 화면이 0.1초 넘게 멈춘 순간마다
 // 크롬이 알려 주는 원인 스크립트(주소·함수·걸린 시간)를 콘솔에 「[MF perf]」로 남기고 window.__mfPerf 에도 모아 둔다.
@@ -146,6 +182,16 @@ try {
 } catch {
   /* 진단은 못 켜도 그만 */
 }
+
+/** 글자·속성이 정말 달라졌을 때만 바꾼다. 같은 값이라도 다시 쓰면 브라우저가 화면 전체의 모양을 다시 계산한다. */
+const setText = (el, text) => {
+  if (el.textContent !== text) el.textContent = text;
+};
+const setAttr = (el, name, value) => {
+  if (value === null) {
+    if (el.hasAttribute(name)) el.removeAttribute(name);
+  } else if (el.getAttribute(name) !== value) el.setAttribute(name, value);
+};
 
 /** Small element builder: h("div", { class: "x", onClick }, child, "text"). */
 function h(tag, props, ...children) {
@@ -393,9 +439,9 @@ const taskClock = h("span", { class: "mf-taskbar__clock" });
 function tick() {
   const now = new Date();
   const time = `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
-  clockTime.textContent = time;
-  taskClock.textContent = time;
-  clockDate.textContent = `${now.getMonth() + 1}월 ${now.getDate()}일 ${WEEKDAYS[now.getDay()]}요일`;
+  setText(clockTime, time);
+  setText(taskClock, time);
+  setText(clockDate, `${now.getMonth() + 1}월 ${now.getDate()}일 ${WEEKDAYS[now.getDay()]}요일`);
 }
 tick();
 marinara.setInterval(tick, 15000);
@@ -856,8 +902,7 @@ function refresh() {
   if (screen === "chat") mountChatHead();
   const active = activeTab(screen);
   for (const [id, button] of Object.entries(tabButtons)) {
-    if (id === active) button.setAttribute("aria-current", "page");
-    else button.removeAttribute("aria-current");
+    setAttr(button, "aria-current", id === active ? "page" : null);
   }
   renderTasks();
   queueHighlight();
@@ -866,7 +911,7 @@ function refresh() {
 const queueRefresh = () => {
   if (refreshQueued) return;
   refreshQueued = true;
-  marinara.setTimeout(refresh, 80);
+  marinara.setTimeout(() => afterPaint(refresh), 80);
 };
 
 // ── 「Quotes」 in chats get the accent marker, drawn with the CSS Custom Highlight
@@ -2028,8 +2073,7 @@ function dressChatList() {
   const openId = readOpenChatId();
   for (const row of list.querySelectorAll('[role="button"][data-chat-id]')) {
     const chat = chats.find((item) => item.id === row.dataset.chatId);
-    if (row.dataset.chatId === openId) row.dataset.mfOpen = "";
-    else delete row.dataset.mfOpen;
+    setAttr(row, "data-mf-open", row.dataset.chatId === openId ? "" : null);
     const body = row.querySelector(":scope > .min-w-0.flex-1");
     if (!body) continue;
     const tone = String(toneIndex(body.firstElementChild?.textContent.trim() ?? ""));
@@ -2096,7 +2140,7 @@ function placeShelf(list) {
   const entry = shelves.get(list);
   if (!entry || entry.busy) return;
   const rows = [...list.children].filter((el) => el.hasAttribute("data-index"));
-  const width = list.clientWidth;
+  const width = entry.width ?? list.clientWidth; // 너비는 크기가 바뀔 때만 다시 잰다 (읽을 때마다 화면 전체를 다시 계산하게 된다)
   if (!rows.length || width < 80) return;
   const total = Number(list.dataset.count) || rows.length;
   if (total > SHELF_MAX) {
@@ -2162,7 +2206,11 @@ function layoutShelves() {
     if (shelves.has(list) || !list.querySelector(SHELF_CARD)) continue;
     // 줄이 새로 그려지거나 위치 값이 바뀔 때마다 바로(그림 그리기 전에) 다시 배치한다.
     const mutate = new MutationObserver(() => placeShelf(list));
-    const resize = new ResizeObserver(() => placeShelf(list));
+    const resize = new ResizeObserver(() => {
+      const entry = shelves.get(list);
+      if (entry) entry.width = list.clientWidth;
+      placeShelf(list);
+    });
     shelves.set(list, { gap: undefined, mutate, resize, busy: false });
     // (같은 대상을 observe로 두 번 부르면 앞의 옵션이 덮어써지므로 한 번에 건다.) 줄 style = 가상 목록이 매기는 위치.
     mutate.observe(list, { childList: true, subtree: true, attributes: true, attributeFilter: ["data-count", "style"] });
@@ -2201,7 +2249,7 @@ cleanups.push(
         const target = record.target instanceof Element ? record.target : record.target.parentElement;
         if (target?.closest(".mf-ui, .mf-home")) continue;
         shelfQueued = true;
-        marinara.setTimeout(refreshShelf, 120);
+        marinara.setTimeout(() => afterPaint(refreshShelf), 120);
         return;
       }
     },
@@ -2495,9 +2543,9 @@ const unread = () => {
 
 function renderBell() {
   const count = unread().length;
-  bellCount.textContent = count > 9 ? "9+" : String(count);
-  bellCount.hidden = count === 0;
-  bell.setAttribute("aria-label", count ? `알림 ${count}개` : "알림");
+  setText(bellCount, count > 9 ? "9+" : String(count));
+  setAttr(bellCount, "hidden", count === 0 ? "" : null);
+  setAttr(bell, "aria-label", count ? `알림 ${count}개` : "알림");
 }
 
 function openAlerts() {
@@ -2760,7 +2808,7 @@ cleanups.push(
         if (target?.closest("#mf-root, .mf-home, .mf-ui")) continue;
         if (platQueued) return;
         platQueued = true;
-        marinara.setTimeout(refreshPlatform, 200);
+        marinara.setTimeout(() => afterPaint(refreshPlatform), 200);
         return;
       }
     },
@@ -5649,21 +5697,19 @@ function stockOverlayOpen() {
 let phoneQueued = false;
 function refreshPhone() {
   phoneQueued = false;
-  const overlay = stockOverlayOpen();
+  const overlay = (phonePage || isPhone()) && stockOverlayOpen(); // PC에서는 쓰지 않으니 크기를 재지 않는다
   if (overlay && phonePage) {
     phonePage = null;
     page.hidden = true;
   }
   const show = isPhone() && (phonePage || (root.dataset.mfScreen === "home" && !overlay));
-  if (show) root.dataset.mfPhone = "tabs";
-  else delete root.dataset.mfPhone;
+  setAttr(root, "data-mf-phone", show ? "tabs" : null);
   const count = unread().length;
-  mtabCount.textContent = count > 9 ? "9+" : String(count);
-  mtabCount.hidden = count === 0;
+  setText(mtabCount, count > 9 ? "9+" : String(count));
+  setAttr(mtabCount, "hidden", count === 0 ? "" : null);
   for (const button of mtabs.querySelectorAll(".mf-mtab")) {
     const active = phonePage ? button.dataset.tab === phonePage : root.dataset.mfScreen === "home" && button.dataset.tab === (root.dataset.mfView === "chats" ? "chat" : "home");
-    if (active) button.setAttribute("aria-current", "page");
-    else button.removeAttribute("aria-current");
+    setAttr(button, "aria-current", active ? "page" : null);
   }
 }
 cleanups.push(
@@ -5674,7 +5720,7 @@ cleanups.push(
         if (target?.closest(".mf-mtabs, .mf-mpage")) continue;
         if (phoneQueued) return;
         phoneQueued = true;
-        marinara.setTimeout(refreshPhone, 150);
+        marinara.setTimeout(() => afterPaint(refreshPhone), 150);
         return;
       }
     },
@@ -8379,20 +8425,22 @@ const excerptDeco = {
     return true;
   }
 
+  function checkSelection() {
+    if (modalOpen) return;
+    const found = chatSelectionText();
+    if (found && positionFab(found.range)) {
+      pendingText = found.text;
+      pendingRange = found.range.cloneRange();
+      fab.style.display = "inline-flex";
+    } else {
+      fab.style.display = "none";
+    }
+  }
   let selTimer = 0;
   listen(document, "selectionchange", () => {
     if (modalOpen) return;
     clearTimeout(selTimer);
-    selTimer = setTimeout(() => {
-      const found = chatSelectionText();
-      if (found && positionFab(found.range)) {
-        pendingText = found.text;
-        pendingRange = found.range.cloneRange();
-        fab.style.display = "inline-flex";
-      } else {
-        fab.style.display = "none";
-      }
-    }, 120);
+    selTimer = setTimeout(() => afterPaint(checkSelection), 120); // 고른 글을 읽는 일도 화면을 그린 직후에 해야 멈추지 않는다
   });
   onCleanup(() => clearTimeout(selTimer));
 
