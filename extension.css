@@ -1336,7 +1336,7 @@ display: flex !important;
 flex: 0 0 auto;
 gap: 6px !important;
 }
-:root[data-mf="on"] [data-component="RightPanel"] div:has(> .flex.gap-2 > .mari-panel-gradient-button) > .flex:has(> .relative > input) {
+:root[data-mf="on"] [data-component="RightPanel"] div:has(> .flex.gap-2 > .mari-panel-gradient-button) > .flex:has(> .relative > input, > .mari-chrome-field > label > input) {
 flex: 1 1 220px;
 }
 :root[data-mf="on"] [data-component="RightPanel"] div:has(> .flex.gap-2 > .mari-panel-gradient-button) > :is(.mari-chrome-segmented, .flex.gap-2) > button,
@@ -1355,7 +1355,7 @@ font-size: 0 !important;
 :root[data-mf="on"] [data-component="RightPanel"] div:has(> .flex.gap-2 > .mari-panel-gradient-button) > .flex.flex-col > :only-child > .mari-chrome-control--small:only-child > :not(svg):not(:has(svg)) {
 display: none !important;
 }
-:root[data-mf="on"] [data-component="RightPanel"] div:has(> .flex.gap-2 > .mari-panel-gradient-button) > .flex:has(> .relative > input) :is(input, select) {
+:root[data-mf="on"] [data-component="RightPanel"] div:has(> .flex.gap-2 > .mari-panel-gradient-button) > .flex:has(> .relative > input, > .mari-chrome-field > label > input) :is(input, select) {
 height: 36px !important;
 }
 @media (max-width: 640px) {
@@ -1740,6 +1740,10 @@ box-shadow: none !important;
 border-color: var(--mf-line) !important;
 }
 :root[data-mf="on"] [data-component="RightPanel"] :is([class*="bg-gradient-to-br"][class*="h-9"], [class*="bg-gradient-to-br"][class*="h-10"], .mari-panel-gradient-surface):is(:has(svg.lucide-book-open), :has(svg.lucide-file-text), :has(svg.lucide-settings-2), :has(svg.lucide-plug), :has(svg.lucide-plug-zap)) :is(svg.lucide-book-open, svg.lucide-file-text, svg.lucide-settings-2, svg.lucide-plug, svg.lucide-plug-zap) {
+display: none !important;
+}
+/* 마리나라 2.5.4: 기본 아이콘을 칸 전체를 채우는 span으로 한 겹 더 감싸서, 그 빈 span이 아래에서 그리는 그림을 칸 밖으로 밀어낸다. */
+:root[data-mf="on"] [data-component="RightPanel"] :is([class*="bg-gradient-to-br"][class*="h-9"], [class*="bg-gradient-to-br"][class*="h-10"], .mari-panel-gradient-surface) > span:has(> span[aria-hidden="true"] > :is(svg.lucide-book-open, svg.lucide-file-text, svg.lucide-settings-2, svg.lucide-plug, svg.lucide-plug-zap)) {
 display: none !important;
 }
 :root[data-mf="on"] [data-component="RightPanel"] :is([class*="bg-gradient-to-br"][class*="h-9"], [class*="bg-gradient-to-br"][class*="h-10"], .mari-panel-gradient-surface):is(:has(svg.lucide-book-open), :has(svg.lucide-file-text), :has(svg.lucide-settings-2), :has(svg.lucide-plug), :has(svg.lucide-plug-zap))::after {
@@ -6050,21 +6054,21 @@ height: 32px !important;
 min-height: 32px !important;
 flex-basis: 32px !important;
 }
-:root[data-mf="on"] [data-component="RightPanel"] div:has(> .flex.gap-2 > .mari-panel-gradient-button) > .flex:has(> .relative > input) {
+:root[data-mf="on"] [data-component="RightPanel"] div:has(> .flex.gap-2 > .mari-panel-gradient-button) > .flex:has(> .relative > input, > .mari-chrome-field > label > input) {
 order: 5;
 flex: 1 1 100%;
 }
-:root[data-mf="on"] [data-component="RightPanel"] div:has(> .flex.gap-2 > .mari-panel-gradient-button) > .flex:has(> .relative > input) > .relative:has(> select) {
+:root[data-mf="on"] [data-component="RightPanel"] div:has(> .flex.gap-2 > .mari-panel-gradient-button) > .flex:has(> .relative > input, > .mari-chrome-field > label > input) > .relative:has(> select) {
 flex: 0 0 auto;
 max-width: 96px;
 }
-:root[data-mf="on"] [data-component="RightPanel"] div:has(> .flex.gap-2 > .mari-panel-gradient-button) > .flex:has(> .relative > input) ~ * {
+:root[data-mf="on"] [data-component="RightPanel"] div:has(> .flex.gap-2 > .mari-panel-gradient-button) > .flex:has(> .relative > input, > .mari-chrome-field > label > input) ~ * {
 order: 6;
 }
 :root[data-mf="on"] [data-component="RightPanel"] div:has(> .flex.gap-2 > .mari-panel-gradient-button) > .flex.flex-col:has(> :only-child > .mari-chrome-control--small:only-child) {
 order: 4 !important;
 }
-:root[data-mf="on"] [data-component="RightPanel"] div:has(> .flex.gap-2 > .mari-panel-gradient-button) > .flex:has(> .relative > input) > .relative:has(> input) {
+:root[data-mf="on"] [data-component="RightPanel"] div:has(> .flex.gap-2 > .mari-panel-gradient-button) > .flex:has(> .relative > input, > .mari-chrome-field > label > input) > :is(.relative:has(> input), .mari-chrome-field) {
 min-width: 0;
 }
 :root[data-mf="on"] .mari-settings-search-header {
