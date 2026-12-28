@@ -6890,6 +6890,8 @@ listen(doc, "click", (event) => {
     try { candidates = Array.from(document.querySelectorAll('button[aria-haspopup="menu"]')); } catch { return null; }
     for (const btn of candidates) {
       if (isOurs(btn) || !laidOut(btn)) continue;
+      // 마리나라 2.5.4: 채팅 목록과 라이브러리 도구줄에도 같은 모양의 ⋯ 버튼이 있다. 채팅방 툴바의 것만 찾는다
+      if (btn.closest('[data-component="ChatSidebar"], [data-component="RightPanel"], [data-component$="Float"]')) continue;
       if (btn.querySelector("svg.lucide-ellipsis, svg.lucide-more-horizontal") || btn.getAttribute("aria-label") === "More options") return btn;
     }
     return null;
@@ -6918,7 +6920,8 @@ listen(doc, "click", (event) => {
       }
       // PC 환경(MARINARA FRAME 하단 작업표시줄 표시 중)에서는 알림 종(.mf-bell) 바로 옆에 배치한다
       const mfTaskbar = document.querySelector(".mf-taskbar");
-      const mfTaskbarVisible = !!(mfTaskbar?.isConnected && laidOut(mfTaskbar));
+      // 작업표시줄은 position: fixed라 laidOut으로는 늘 「안 보임」이 된다
+      const mfTaskbarVisible = !!(mfTaskbar?.isConnected && (mfTaskbar.checkVisibility?.() ?? mfTaskbar.getClientRects().length > 0));
       if (mfTaskbarVisible) {
         const nextClass = "exd-topbar-btn is-mf-taskbar";
         if (topbarBtn.className !== nextClass) { topbarBtn.className = nextClass; markDirty(); }
